@@ -47,7 +47,114 @@ conn = get_conn()
 
 # ── Tab Layout ──
 
-tab1, tab2 = st.tabs(["📊 Token Savings", "🧠 Governor Decisions"])
+live_tab, tab1, tab2 = st.tabs(
+    ["⚡ Live Demo", "📊 Token Savings", "🧠 Governor Decisions"]
+)
+
+# ── Live Demo ──
+
+with live_tab:
+    st.subheader("Verified Cold → Warm Cost Proof")
+    st.caption(
+        "Both provider calls are live. The first bypasses a verified pre-warmed "
+        "EverOS episode to establish the large-model baseline; the second performs "
+        "a real memory retrieval and routes the identical workload through the "
+        "small model. Both calls are logged to Snowflake."
+    )
+
+    demo_query = st.text_area(
+        "Demo workload",
+        value=(
+            "Design and compare two rollout strategies for an AI support agent "
+            "that must preserve answer quality while minimizing inference cost. "
+            "Give a concise recommendation with three reasons."
+        ),
+        height=110,
+        disabled=True,
+    )
+
+    if st.button("▶ Run verified live demo", type="primary", use_container_width=True):
+        if not demo_query.strip():
+            st.warning("Enter a workload before running the demo.")
+        else:
+            try:
+                with st.spinner(
+                    "Running the live cold baseline and verified warm route…"
+                ):
+                    demo_resp = requests.post(
+                        f"{PROXY_URL}/demo/run",
+                        json={"query": demo_query},
+                        timeout=120,
+                    )
+                    demo_resp.raise_for_status()
+                    st.session_state["latest_live_demo"] = demo_resp.json()
+            except requests.RequestException as exc:
+                st.error(f"Live demo request failed: {exc}")
+
+    demo_result = st.session_state.get("latest_live_demo")
+    if demo_result:
+        cold = demo_result.get("cold")
+        warm = demo_result.get("warm")
+
+        if demo_result.get("status") == "memory_not_ready":
+            st.warning(
+                "The pre-warmed EverOS episode is not currently visible. No provider "
+                "tokens were spent and the dashboard did not invent a result."
+            )
+        elif demo_result.get("status") != "ok":
+            st.error(demo_result.get("message", "The warm proof did not complete."))
+        else:
+            st.success(
+                f"Verified {warm['cost_savings_pct']:.1f}% lower inference cost "
+                f"with an EverOS memory score of "
+                f"{demo_result['memory_score']:.4f}."
+            )
+
+        if cold:
+            cold_col, warm_col = st.columns(2)
+            with cold_col:
+                st.markdown("#### Cold baseline")
+                st.metric("Provider cost", f"${cold['provider_cost']:.8f}")
+                st.write(f"**Tier:** `{cold['tier']}`")
+                st.write(f"**Model:** `{cold['model_used']}`")
+                st.write(f"**Tokens:** {cold['actual_tokens']:,}")
+                st.write("**EverOS:** miss")
+
+            with warm_col:
+                st.markdown("#### Warm optimized route")
+                if warm:
+                    st.metric(
+                        "Provider cost",
+                        f"${warm['provider_cost']:.8f}",
+                        delta=f"-{warm['cost_savings_pct']:.1f}%",
+                        delta_color="inverse",
+                    )
+                    st.write(f"**Tier:** `{warm['tier']}`")
+                    st.write(f"**Model:** `{warm['model_used']}`")
+                    st.write(f"**Tokens:** {warm['actual_tokens']:,}")
+                    st.write("**EverOS:** verified hit")
+                else:
+                    st.info("Waiting for a successful warm proof.")
+
+        if warm:
+            if warm["actual_tokens"] > warm["baseline_tokens"]:
+                st.warning(
+                    "Dollar cost fell because model routing became cheaper, while "
+                    "raw token count increased due to retrieved memory context. The "
+                    "governor evaluates that tradeoff instead of blindly optimizing."
+                )
+
+            verdict = warm.get("governor")
+            if verdict:
+                decision = "APPROVE" if verdict["approved"] else "HOLD"
+                st.markdown(f"#### Governor verdict: **{decision}**")
+                st.code(verdict["reasoning"], language=None)
+
+            with st.expander("Compare answer previews"):
+                st.markdown("**Cold answer**")
+                st.write(cold["response"][:800])
+                st.markdown("**Warm answer**")
+                st.write(warm["response"][:800])
 
 # ── Tab 1: Token Savings ──
 

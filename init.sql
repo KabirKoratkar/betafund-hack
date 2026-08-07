@@ -45,8 +45,10 @@ SELECT
     ROUND(SUM(CASE WHEN memory_hit THEN 1 ELSE 0 END)::FLOAT / COUNT(*) * 100, 1) as hit_rate_pct,
     SUM(original_tokens) as total_original_tokens,
     SUM(optimized_tokens) as total_optimized_tokens,
-    SUM(tokens_saved) as total_tokens_saved,
-    ROUND(SUM(tokens_saved)::FLOAT / NULLIF(SUM(original_tokens), 0) * 100, 1) as savings_pct,
+    -- Older rehearsals could record negative token deltas. They are useful raw
+    -- traces, but a negative value must not be presented as "tokens saved."
+    SUM(GREATEST(tokens_saved, 0)) as total_tokens_saved,
+    ROUND(SUM(GREATEST(tokens_saved, 0))::FLOAT / NULLIF(SUM(original_tokens), 0) * 100, 1) as savings_pct,
     ROUND(SUM(cost_original), 4) as total_cost_before,
     ROUND(SUM(cost_optimized), 4) as total_cost_after,
     ROUND(SUM(cost_original) - SUM(cost_optimized), 4) as total_saved

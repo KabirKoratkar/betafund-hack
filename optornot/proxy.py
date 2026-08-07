@@ -14,8 +14,10 @@ Flow:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -60,6 +62,15 @@ class ChatRequest(BaseModel):
     user_id: str = "anon"
     session_id: str = "default"
     model: str | None = None
+    bypass_memory: bool = False
+
+
+class LiveDemoRequest(BaseModel):
+    query: str = (
+        "Design and compare two rollout strategies for an AI support agent that "
+        "must preserve answer quality while minimizing inference cost. Give a "
+        "concise recommendation with three reasons."
+    )
 
 
 class GovernorVerdict(BaseModel):
@@ -107,7 +118,7 @@ async def proxy_chat(req: ChatRequest):
     q_hash = semantic_hash(query)
 
     # --- Memory check ---
-    hit = check_memory_hit(req.user_id, query)
+    hit = None if req.bypass_memory else check_memory_hit(req.user_id, query)
     memory_hit = hit is not None
 
     # --- Route ---
@@ -121,7 +132,9 @@ async def proxy_chat(req: ChatRequest):
 
     # --- Build the smallest defensible prompt ---
     model_tier = route["model_tier"]
-    if memory_hit:
+    if req.bypass_memory:
+        context_memories = []
+    elif memory_hit:
         context_memories = [hit]
     else:
         context_memories = search_memory(req.user_id, query, top_k=3)
@@ -298,6 +311,94 @@ async def governor_stats():
             }
         )
     return {"clusters": results}
+
+
+@app.post("/demo/run")
+async def run_live_demo(req: LiveDemoRequest):
+    """Run a deterministic live proof against a verified pre-warmed episode.
+
+    EverOS indexing latency is intentionally removed from the three-minute
+    stage path. Both provider calls remain live: the first explicitly bypasses
+    memory to establish the large-model baseline, while the second performs a
+    real EverOS retrieval and routes the same workload through the small model.
+    """
+    run_id = uuid.uuid4().hex[:10]
+    user_id = os.getenv("STAGE_DEMO_USER_ID", "local-demo-20260807")
+    session_id = f"stage-demo-session-{run_id}"
+    memory_proof = check_memory_hit(user_id, req.query)
+    if memory_proof is None:
+        return {
+            "status": "memory_not_ready",
+            "run_id": run_id,
+            "waited_seconds": 0.0,
+            "memory_score": None,
+            "cold": None,
+            "warm": None,
+            "message": (
+                "The pre-warmed EverOS episode is not currently visible. The "
+                "stage demo stopped before spending provider tokens."
+            ),
+        }
+
+    cold_request = ChatRequest(
+        messages=[Message(role="user", content=req.query)],
+        user_id=user_id,
+        session_id=session_id,
+        bypass_memory=True,
+    )
+    warm_request = ChatRequest(
+        messages=[Message(role="user", content=req.query)],
+        user_id=user_id,
+        session_id=session_id,
+    )
+
+    try:
+        cold = await proxy_chat(cold_request)
+    except Exception as exc:  # noqa: BLE001 - stage endpoint must fail as JSON
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        status_suffix = f" with HTTP {status_code}" if status_code else ""
+        return {
+            "status": "provider_error",
+            "run_id": run_id,
+            "waited_seconds": 0.0,
+            "memory_score": memory_proof.get("score"),
+            "cold": None,
+            "warm": None,
+            "message": f"Cold provider call failed{status_suffix}. Retry safely.",
+        }
+
+    # Avoid immediately bursting the provider even though the two calls use
+    # different model tiers. call_llm also retries bounded transient failures.
+    await asyncio.sleep(1.5)
+    try:
+        warm = await proxy_chat(warm_request)
+    except Exception as exc:  # noqa: BLE001 - stage endpoint must fail as JSON
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        status_suffix = f" with HTTP {status_code}" if status_code else ""
+        return {
+            "status": "provider_error",
+            "run_id": run_id,
+            "waited_seconds": 1.5,
+            "memory_score": memory_proof.get("score"),
+            "cold": cold.model_dump(),
+            "warm": None,
+            "message": f"Warm provider call failed{status_suffix}. Retry safely.",
+        }
+    status = "ok" if warm.memory_hit else "warm_miss"
+    return {
+        "status": status,
+        "run_id": run_id,
+        "waited_seconds": 0.0,
+        "memory_score": memory_proof.get("score"),
+        "memory_mode": "prewarmed_verified",
+        "cold": cold.model_dump(),
+        "warm": warm.model_dump(),
+        "message": (
+            "Verified cold-to-warm run completed."
+            if status == "ok"
+            else "EverOS was visible during polling, but the warm request missed."
+        ),
+    }
 
 
 @app.get("/health")

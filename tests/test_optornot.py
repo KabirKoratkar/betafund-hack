@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -16,7 +16,7 @@ from optornot.governor import (
     estimate_future_uses,
     evaluate_cluster,
 )
-from optornot.llm import LLMResult, _usage_from_response
+from optornot.llm import LLMResult, _usage_from_response, call_llm
 from optornot.logger import log_governor_decision, log_trace
 from optornot.memory import _cloud_add, _cloud_search, _normalize_search_payload
 
@@ -100,6 +100,33 @@ class OpenRouterUsageTests(unittest.TestCase):
         self.assertEqual(receipt["total_tokens"], 0)
         self.assertEqual(receipt["usage_source"], "missing")
 
+    def test_retries_transient_rate_limit(self) -> None:
+        rate_limited = Mock(status_code=429, headers={})
+        success = Mock(status_code=200, headers={})
+        success.json.return_value = {
+            "model": "test/model",
+            "choices": [{"message": {"content": "Recovered"}}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+                "cost": 0.0001,
+            },
+        }
+
+        with (
+            patch(
+                "optornot.llm.httpx.post",
+                side_effect=[rate_limited, success],
+            ) as provider,
+            patch("optornot.llm.time.sleep") as sleeper,
+        ):
+            result = call_llm("hello", "cheap")
+
+        self.assertEqual(result.text, "Recovered")
+        self.assertEqual(provider.call_count, 2)
+        sleeper.assert_called_once_with(1.5)
+
 
 class ProxyEconomicsTests(unittest.TestCase):
     def test_cold_call_then_memory_context_uses_observed_receipts(self) -> None:
@@ -157,6 +184,71 @@ class ProxyEconomicsTests(unittest.TestCase):
         self.assertEqual(warm.json()["cost_savings_pct"], 80.0)
         self.assertEqual(warm.json()["governor"]["savings_source"], "measured")
         self.assertEqual(provider.call_count, 2)
+
+
+class LiveDemoTests(unittest.TestCase):
+    def test_live_demo_guarantees_cold_then_verified_warm(self) -> None:
+        cold = proxy.ChatResponse(
+            response="Cold answer",
+            tier="full_agent",
+            tokens_saved=0,
+            cost_saved=0.0,
+            baseline_cost=0.001,
+            cost_savings_pct=0.0,
+            baseline_tokens=100,
+            actual_tokens=100,
+            prompt_tokens=40,
+            completion_tokens=60,
+            provider_cost=0.001,
+            usage_source="openrouter",
+            memory_hit=False,
+            model_used="large-model",
+            latency_ms=500,
+        )
+        warm = proxy.ChatResponse(
+            response="Warm answer",
+            tier="memory_context",
+            tokens_saved=60,
+            cost_saved=0.0008,
+            baseline_cost=0.001,
+            cost_savings_pct=80.0,
+            baseline_tokens=100,
+            actual_tokens=40,
+            prompt_tokens=30,
+            completion_tokens=10,
+            provider_cost=0.0002,
+            usage_source="openrouter",
+            memory_hit=True,
+            model_used="small-model",
+            latency_ms=200,
+        )
+
+        orchestrated_chat = AsyncMock(side_effect=[cold, warm])
+        with (
+            patch.object(proxy, "get_snowflake_conn", return_value=None),
+            patch.object(proxy, "proxy_chat", orchestrated_chat),
+            patch.object(
+                proxy,
+                "check_memory_hit",
+                return_value={"content": "episode", "score": 0.99},
+            ),
+            TestClient(proxy.app) as client,
+        ):
+            response = client.post("/demo/run", json={"query": "Design a plan"})
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["memory_score"], 0.99)
+        self.assertEqual(payload["cold"]["tier"], "full_agent")
+        self.assertEqual(payload["warm"]["tier"], "memory_context")
+        self.assertEqual(payload["warm"]["cost_savings_pct"], 80.0)
+        self.assertEqual(orchestrated_chat.await_count, 2)
+        cold_request = orchestrated_chat.await_args_list[0].args[0]
+        warm_request = orchestrated_chat.await_args_list[1].args[0]
+        self.assertTrue(cold_request.bypass_memory)
+        self.assertFalse(warm_request.bypass_memory)
+        self.assertEqual(cold_request.user_id, warm_request.user_id)
 
 
 class SnowflakeLoggingTests(unittest.TestCase):
