@@ -1,10 +1,21 @@
-snowflake-connector-python
-everos
-everos-cloud-sdk
+# Core
 fastapi
 uvicorn[standard]
 httpx
-streamlit
 python-dotenv
 tiktoken
+pydantic
+
+# EverOS — pick ONE:
+#   Cloud (managed): uncomment everos-cloud
+#   Local (self-hosted): uncomment everos
+everos-cloud
+# everos
+
+# Snowflake (for logging + dashboard)
+snowflake-connector-python
+
+# Dashboard
+streamlit
 pandas
+requests
