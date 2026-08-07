@@ -250,6 +250,25 @@ class LiveDemoTests(unittest.TestCase):
         self.assertFalse(warm_request.bypass_memory)
         self.assertEqual(cold_request.user_id, warm_request.user_id)
 
+    def test_approve_example_uses_measured_compression_and_discloses_traffic(self) -> None:
+        with (
+            patch.object(proxy, "get_snowflake_conn", return_value=None),
+            TestClient(proxy.app) as client,
+        ):
+            response = client.get("/demo/approve-example")
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["benchmark_type"], "controlled_deterministic")
+        self.assertGreater(payload["raw_tokens"], payload["compact_tokens"])
+        self.assertEqual(
+            payload["measured_savings_per_use"],
+            payload["raw_tokens"] - payload["compact_tokens"],
+        )
+        self.assertTrue(payload["decision"]["approved"])
+        self.assertEqual(payload["decision"]["savings_source"], "measured")
+        self.assertIn("not production customer history", payload["disclosure"])
+
 
 class SnowflakeLoggingTests(unittest.TestCase):
     class FakeCursor:
