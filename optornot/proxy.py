@@ -5,8 +5,8 @@ FastAPI server that intercepts LLM calls + runs the governor.
 
 Flow:
   1. Query comes in → check EverOS memory
-  2. If memory hit → return cached (Tier 0)
-  3. If miss → route to cheap/full model via OpenRouter
+  2. If memory hit → route compact context through the cheap model
+  3. If miss → route the raw query to a cheap/full model
   4. Log everything to Snowflake
   5. Governor evaluates: would consolidation have positive expected value?
   6. Log an advisory verdict; execution requires a targeted EverOS adapter.
@@ -82,6 +82,8 @@ class ChatResponse(BaseModel):
     tier: str
     tokens_saved: int
     cost_saved: float
+    baseline_cost: float
+    cost_savings_pct: float
     baseline_tokens: int
     actual_tokens: int
     prompt_tokens: int
@@ -117,53 +119,47 @@ async def proxy_chat(req: ChatRequest):
     # advisory until a cluster-targeted execution adapter exists.
     cluster_id = f"{req.user_id}:{q_hash}"
 
-    # --- Get response ---
+    # --- Build the smallest defensible prompt ---
+    model_tier = route["model_tier"]
     if memory_hit:
-        response_text = hit.get("content", hit.get("memory", str(hit)))
-        prompt_tokens = 0
-        completion_tokens = 0
-        actual_tokens = 0
-        actual_cost = 0.0
-        usage_source = "memory_hit"
-        model_tier = None
-        model_used = "memory"
+        context_memories = [hit]
     else:
-        model_tier = route["model_tier"]
         context_memories = search_memory(req.user_id, query, top_k=3)
 
-        if context_memories:
-            known = "\n".join(
-                m.get("content", m.get("memory", ""))
-                for m in context_memories
-                if isinstance(m, dict)
-            )
-            optimized_prompt = (
-                f"Known context about this user:\n{known}\n\n"
-                f"New question (answer concisely): {query}"
-            )
-        else:
-            optimized_prompt = query
+    if context_memories:
+        known = "\n".join(
+            m.get("content", m.get("memory", ""))
+            for m in context_memories
+            if isinstance(m, dict)
+        )
+        optimized_prompt = (
+            f"Relevant memory context:\n{known}\n\n"
+            f"Answer the new question accurately and concisely. Do not merely "
+            f"repeat or narrate the memory.\nQuestion: {query}"
+        )
+    else:
+        optimized_prompt = query
 
-        llm_result = call_llm(optimized_prompt, model_tier)
-        response_text = llm_result.text
-        prompt_tokens = llm_result.prompt_tokens
-        completion_tokens = llm_result.completion_tokens
-        actual_tokens = llm_result.total_tokens
-        actual_cost = llm_result.cost
-        usage_source = llm_result.usage_source
-        model_used = llm_result.model
+    llm_result = call_llm(optimized_prompt, model_tier)
+    response_text = llm_result.text
+    prompt_tokens = llm_result.prompt_tokens
+    completion_tokens = llm_result.completion_tokens
+    actual_tokens = llm_result.total_tokens
+    actual_cost = llm_result.cost
+    usage_source = llm_result.usage_source
+    model_used = llm_result.model
 
-        # Defensive fallback: keep the demo operational if a provider omits
-        # usage, while labeling the receipt as estimated instead of measured.
-        if not actual_tokens:
-            prompt_tokens = count_tokens(optimized_prompt)
-            completion_tokens = count_tokens(response_text)
-            actual_tokens = prompt_tokens + completion_tokens
-            usage_source = "estimated_fallback"
-        if actual_cost is None:
-            actual_cost = estimate_cost(
-                prompt_tokens, model_tier, "input"
-            ) + estimate_cost(completion_tokens, model_tier, "output")
+    # Defensive fallback: keep the demo operational if a provider omits
+    # usage, while labeling the receipt as estimated instead of measured.
+    if not actual_tokens:
+        prompt_tokens = count_tokens(optimized_prompt)
+        completion_tokens = count_tokens(response_text)
+        actual_tokens = prompt_tokens + completion_tokens
+        usage_source = "estimated_fallback"
+    if actual_cost is None:
+        actual_cost = estimate_cost(prompt_tokens, model_tier, "input") + estimate_cost(
+            completion_tokens, model_tier, "output"
+        )
 
     # --- Savings math ---
     record_observation(
@@ -252,6 +248,12 @@ async def proxy_chat(req: ChatRequest):
         tier=route["tier"],
         tokens_saved=max(tokens_saved, 0),
         cost_saved=round(max(cost_original - cost_optimized, 0), 6),
+        baseline_cost=round(cost_original, 8),
+        cost_savings_pct=round(
+            max(cost_original - cost_optimized, 0) / cost_original * 100, 1
+        )
+        if cost_original
+        else 0.0,
         baseline_tokens=original_tokens,
         actual_tokens=actual_tokens,
         prompt_tokens=prompt_tokens,

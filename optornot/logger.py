@@ -8,15 +8,19 @@ The Streamlit dashboard reads from this table to show live savings.
 import os
 
 import snowflake.connector
-from dotenv import load_dotenv
 
-load_dotenv()
+try:
+    from .config import configured_value, load_environment
+except ImportError:
+    from config import configured_value, load_environment
+
+load_environment()
 
 
 def get_snowflake_conn():
     """Create a Snowflake connection using env vars."""
     required = ("SNOWFLAKE_ACCOUNT", "SNOWFLAKE_USER", "SNOWFLAKE_PASSWORD")
-    if not all(os.getenv(name) for name in required):
+    if not all(configured_value(name) for name in required):
         print("[snowflake] credentials missing; running without persistence")
         return None
     return snowflake.connector.connect(

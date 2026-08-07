@@ -11,10 +11,15 @@ Usage: Run as a simple CLI or integrate into the Streamlit dashboard.
 
 import os
 import sys
-import snowflake.connector
-from dotenv import load_dotenv
 
-load_dotenv()
+import snowflake.connector
+
+try:
+    from .config import load_environment
+except ImportError:
+    from config import load_environment
+
+load_environment()
 
 
 def get_conn():
@@ -90,5 +95,7 @@ def answer(natural_input: str) -> str:
 
 
 if __name__ == "__main__":
-    question = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else "How much have you saved me?"
+    question = (
+        " ".join(sys.argv[1:]) if len(sys.argv) > 1 else "How much have you saved me?"
+    )
     print(answer(question))

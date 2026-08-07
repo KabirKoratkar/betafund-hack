@@ -3,7 +3,7 @@ OptOrNot Demo Script
 --------------------
 Sends a scripted sequence of queries to the proxy to demonstrate:
   1. Cold queries (Tier 2 — full model, no memory)
-  2. Repeated queries (Tier 0 — memory hit, zero tokens)
+  2. Repeated queries (Tier 0 — EverOS context + cheap model)
   3. Governor flipping from HOLD → APPROVE as hit count rises
 
 Run the proxy first (`python proxy.py`), then:
@@ -43,7 +43,7 @@ def send(query: str, label: str = ""):
 
     tier = data["tier"]
     tier_color = (
-        GREEN if tier == "memory_hit" else (YELLOW if tier == "compressed" else RED)
+        GREEN if tier == "memory_context" else (YELLOW if tier == "compressed" else RED)
     )
 
     print(f"\n{'=' * 70}")
@@ -54,6 +54,7 @@ def send(query: str, label: str = ""):
     print(f"  Memory hit:  {'✅ YES' if data['memory_hit'] else '❌ no'}")
     print(f"  Tokens saved: {data['tokens_saved']}")
     print(f"  Cost saved:  ${data['cost_saved']:.6f}")
+    print(f"  Cost cut:    {data['cost_savings_pct']:.1f}%")
     print(
         f"  Receipt:     {data['actual_tokens']} actual / "
         f"{data['baseline_tokens']} baseline tokens ({data['usage_source']})"

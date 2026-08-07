@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 import unittest
 from unittest.mock import patch
@@ -7,6 +8,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from optornot import proxy
+from optornot.config import configured_value
 from optornot.governor import (
     MAX_EXPECTED_USES,
     ClusterStats,
@@ -100,14 +102,23 @@ class OpenRouterUsageTests(unittest.TestCase):
 
 
 class ProxyEconomicsTests(unittest.TestCase):
-    def test_cold_call_then_memory_hit_uses_observed_receipt(self) -> None:
-        provider_result = LLMResult(
+    def test_cold_call_then_memory_context_uses_observed_receipts(self) -> None:
+        cold_result = LLMResult(
             text="Paris",
             model="test/provider-model",
             prompt_tokens=40,
             completion_tokens=60,
             total_tokens=100,
             cost=0.001,
+            usage_source="openrouter",
+        )
+        warm_result = LLMResult(
+            text="Paris",
+            model="test/provider-model",
+            prompt_tokens=30,
+            completion_tokens=10,
+            total_tokens=40,
+            cost=0.0002,
             usage_source="openrouter",
         )
         request = {
@@ -127,7 +138,9 @@ class ProxyEconomicsTests(unittest.TestCase):
             ),
             patch.object(proxy, "search_memory", return_value=[]),
             patch.object(proxy, "add_memory", return_value={"status": "ok"}),
-            patch.object(proxy, "call_llm", return_value=provider_result) as provider,
+            patch.object(
+                proxy, "call_llm", side_effect=[cold_result, warm_result]
+            ) as provider,
             TestClient(proxy.app) as client,
         ):
             cold = client.post("/v1/chat/completions", json=request)
@@ -138,10 +151,12 @@ class ProxyEconomicsTests(unittest.TestCase):
         self.assertEqual(cold.json()["usage_source"], "openrouter")
         self.assertEqual(warm.status_code, 200)
         self.assertEqual(warm.json()["baseline_tokens"], 100)
-        self.assertEqual(warm.json()["actual_tokens"], 0)
-        self.assertEqual(warm.json()["tokens_saved"], 100)
+        self.assertEqual(warm.json()["actual_tokens"], 40)
+        self.assertEqual(warm.json()["tokens_saved"], 60)
+        self.assertEqual(warm.json()["baseline_cost"], 0.001)
+        self.assertEqual(warm.json()["cost_savings_pct"], 80.0)
         self.assertEqual(warm.json()["governor"]["savings_source"], "measured")
-        provider.assert_called_once()
+        self.assertEqual(provider.call_count, 2)
 
 
 class SnowflakeLoggingTests(unittest.TestCase):
@@ -176,6 +191,16 @@ class SnowflakeLoggingTests(unittest.TestCase):
         self.assertEqual(len(trace_params), 18)
         self.assertIn("savings_source, optimization_cost_source", decision_sql)
         self.assertEqual(len(decision_params), 12)
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_template_snowflake_values_are_not_treated_as_credentials(self) -> None:
+        with patch.dict(os.environ, {"SNOWFLAKE_USER": "your_username"}):
+            self.assertIsNone(configured_value("SNOWFLAKE_USER"))
+
+    def test_real_values_are_preserved(self) -> None:
+        with patch.dict(os.environ, {"SNOWFLAKE_USER": "hackathon_user"}):
+            self.assertEqual(configured_value("SNOWFLAKE_USER"), "hackathon_user")
 
 
 class EverOSNormalizationTests(unittest.TestCase):
@@ -239,12 +264,16 @@ class EverOSNormalizationTests(unittest.TestCase):
             added = _cloud_add(
                 "user",
                 "session",
-                [{"role": "user", "content": "remember this"}],
+                [
+                    {"role": "user", "content": "remember this"},
+                    {"role": "assistant", "content": "remembered"},
+                ],
             )
             found = _cloud_search("user", "remember", top_k=3)
 
         self.assertEqual(added["status"], "ok")
         self.assertEqual([name for name, _ in fake.calls], ["add", "flush", "search"])
+        self.assertEqual(fake.calls[0][1]["messages"][1]["sender_id"], "optornot-agent")
         self.assertEqual(found[0]["content"], "Cloud memory")
         self.assertEqual(found[0]["score"], 0.96)
 
