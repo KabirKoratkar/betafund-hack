@@ -9,6 +9,7 @@ via one endpoint. You pick the model string and it routes for you.
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 
 import httpx
@@ -78,19 +79,34 @@ def call_llm(prompt: str, model_tier: str = "full") -> LLMResult:
     """
     model = MODELS.get(model_tier, MODELS["full"])
 
-    resp = httpx.post(
-        OPENROUTER_URL,
-        headers={
-            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 1024,
-        },
-        timeout=30.0,
-    )
+    resp = None
+    retryable_statuses = {429, 500, 502, 503, 504}
+    for attempt in range(4):
+        resp = httpx.post(
+            OPENROUTER_URL,
+            headers={
+                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 1024,
+            },
+            timeout=30.0,
+        )
+        if resp.status_code not in retryable_statuses or attempt == 3:
+            break
+
+        retry_after = resp.headers.get("Retry-After")
+        try:
+            provider_delay = float(retry_after) if retry_after else 0.0
+        except ValueError:
+            provider_delay = 0.0
+        delay = min(max(provider_delay, 1.5 * (2**attempt)), 6.0)
+        time.sleep(delay)
+
+    assert resp is not None
     resp.raise_for_status()
     data = resp.json()
 
