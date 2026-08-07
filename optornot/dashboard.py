@@ -6,6 +6,7 @@ Streamlit app showing live token savings + governor decisions.
 Run:  streamlit run dashboard.py
 """
 
+import hmac
 import os
 
 import pandas as pd
@@ -21,6 +22,15 @@ except ImportError:
 load_environment()
 
 st.set_page_config(page_title="OptOrNot", page_icon="⚡", layout="wide")
+
+DEMO_ACCESS_CODE = os.getenv("DEMO_ACCESS_CODE")
+if DEMO_ACCESS_CODE:
+    st.title("⚡ OptOrNot — Shared Demo")
+    supplied_code = st.text_input("Demo access code", type="password")
+    if not supplied_code or not hmac.compare_digest(supplied_code, DEMO_ACCESS_CODE):
+        st.caption("Enter the temporary access code supplied by the demo host.")
+        st.stop()
+
 st.title("⚡ OptOrNot — To Optimize or Not")
 
 PROXY_URL = os.getenv("PROXY_URL", "http://localhost:8080")
