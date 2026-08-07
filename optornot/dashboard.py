@@ -166,6 +166,19 @@ st.markdown(
     }
     .oon-verdict { color: var(--oon-amber); font: 800 .71rem/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .11em; }
     .oon-governor-card p { color: #c8d0d6; margin: .65rem 0 0; line-height: 1.55; }
+    .oon-approve-card {
+        margin: 1rem 0 1.4rem; padding: 1.2rem 1.3rem; border: 1px solid rgba(184,255,90,.3);
+        border-radius: .8rem; background: linear-gradient(115deg, rgba(184,255,90,.1), rgba(13,18,19,.88));
+    }
+    .oon-approve-top { display: flex; justify-content: space-between; gap: 1rem; align-items: start; }
+    .oon-approve-badge { color: var(--oon-green); font: 800 .72rem/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .12em; }
+    .oon-approve-card h3 { margin: .55rem 0 .25rem; font-size: 1.25rem; }
+    .oon-approve-card p { color: #aab5bc; margin: 0; font-size: .82rem; }
+    .oon-benchmark-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: .6rem; margin-top: 1rem; }
+    .oon-benchmark-stat { padding: .75rem; border: 1px solid rgba(184,255,90,.14); border-radius: .55rem; background: rgba(5,10,8,.42); }
+    .oon-benchmark-stat span { display: block; color: var(--oon-muted); font: 650 .6rem/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .07em; }
+    .oon-benchmark-stat strong { display: block; color: var(--oon-text); margin-top: .38rem; font-size: 1.18rem; }
+    .oon-disclosure { margin-top: .85rem; color: #7f8d85; font: 550 .66rem/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
 
     [data-testid="stMetric"] {
         min-height: 118px; padding: 1rem 1.05rem; border: 1px solid var(--oon-line);
@@ -189,6 +202,7 @@ st.markdown(
         .oon-hero { padding-top: 2.4rem; }
         .oon-proof-banner { align-items: start; flex-direction: column; }
         .oon-topline { align-items: start; gap: 1rem; }
+        .oon-benchmark-grid { grid-template-columns: repeat(2, 1fr); }
     }
     </style>
     """,
@@ -491,6 +505,36 @@ with governor_tab:
         """,
         unsafe_allow_html=True,
     )
+
+    try:
+        benchmark_resp = requests.get(f"{PROXY_URL}/demo/approve-example", timeout=5)
+        benchmark_resp.raise_for_status()
+        benchmark = benchmark_resp.json()
+        benchmark_decision = benchmark["decision"]
+        benchmark_badge = "APPROVE" if benchmark_decision["approved"] else "HOLD"
+        st.markdown(
+            f"""
+            <div class="oon-approve-card">
+              <div class="oon-approve-top">
+                <div>
+                  <div class="oon-approve-badge">CONTROLLED BENCHMARK / {benchmark_badge}</div>
+                  <h3>{html.escape(benchmark['scenario'])}</h3>
+                  <p>{html.escape(benchmark_decision['reasoning'])}</p>
+                </div>
+              </div>
+              <div class="oon-benchmark-grid">
+                <div class="oon-benchmark-stat"><span>RAW → COMPACT</span><strong>{benchmark['raw_tokens']} → {benchmark['compact_tokens']}</strong></div>
+                <div class="oon-benchmark-stat"><span>MEASURED SAVINGS / USE</span><strong>{benchmark['measured_savings_per_use']} tokens</strong></div>
+                <div class="oon-benchmark-stat"><span>EXPECTED NET VALUE</span><strong>+{benchmark_decision['env']:.0f}</strong></div>
+                <div class="oon-benchmark-stat"><span>CONFIDENCE</span><strong>{benchmark_decision['confidence']:.0%}</strong></div>
+              </div>
+              <div class="oon-disclosure">{html.escape(benchmark['disclosure'])}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    except requests.RequestException:
+        st.info("The positive-ROI benchmark is unavailable while the proxy is offline.")
 
     try:
         resp = requests.get(f"{PROXY_URL}/governor/stats", timeout=5)

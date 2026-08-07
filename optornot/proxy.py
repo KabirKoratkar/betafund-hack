@@ -24,13 +24,25 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 
 try:  # Package imports for tests and `uvicorn optornot.proxy:app`.
-    from .governor import observed_baseline, record_observation, should_optimize
+    from .governor import (
+        ClusterStats,
+        evaluate_cluster,
+        observed_baseline,
+        record_observation,
+        should_optimize,
+    )
     from .llm import call_llm
     from .logger import get_snowflake_conn, log_governor_decision, log_trace
     from .memory import add_memory, check_memory_hit, search_memory, semantic_hash
     from .router import count_tokens, estimate_cost, route_query
 except ImportError:  # Script imports for `cd optornot && python proxy.py`.
-    from governor import observed_baseline, record_observation, should_optimize
+    from governor import (
+        ClusterStats,
+        evaluate_cluster,
+        observed_baseline,
+        record_observation,
+        should_optimize,
+    )
     from llm import call_llm
     from logger import get_snowflake_conn, log_governor_decision, log_trace
     from memory import add_memory, check_memory_hit, search_memory, semantic_hash
@@ -397,6 +409,70 @@ async def run_live_demo(req: LiveDemoRequest):
             "Verified cold-to-warm run completed."
             if status == "ok"
             else "EverOS was visible during polling, but the warm request missed."
+        ),
+    }
+
+
+@app.get("/demo/approve-example")
+async def approve_example():
+    """Return a transparent positive-ROI benchmark for the decision boundary.
+
+    The token reduction is measured with the same tokenizer used by the proxy.
+    The regular reuse history is illustrative benchmark traffic and is labeled
+    as such; it is never inserted into the production Snowflake trace ledger.
+    """
+    rules = [
+        "Refunds are allowed within 30 days when the receipt is present and the item is unused.",
+        "Escalate refund requests above 500 dollars to a senior support specialist.",
+        "Never expose internal account identifiers, private notes, or payment credentials.",
+        "For damaged goods, request one photo and offer replacement before refund.",
+    ]
+    raw_memory = "\n".join(rules * 16)
+    compact_memory = "\n".join(dict.fromkeys(raw_memory.splitlines()))
+    raw_tokens = count_tokens(raw_memory)
+    compact_tokens = count_tokens(compact_memory)
+    measured_savings = raw_tokens - compact_tokens
+
+    now = time.time()
+    hit_count = 10
+    stats = ClusterStats(
+        cluster_id="benchmark:repetitive-policy-memory",
+        user_id="benchmark",
+        hit_count=hit_count,
+        hit_timestamps=[
+            now - (hit_count - 1 - index) * 1800 for index in range(hit_count)
+        ],
+        total_tokens_retrieved=raw_tokens * hit_count,
+        avg_retrieval_tokens=raw_tokens,
+        created_at=now - 6 * 3600,
+        cluster_size_tokens=raw_tokens,
+        baseline_samples=hit_count,
+        baseline_tokens_total=raw_tokens * hit_count,
+        savings_samples=hit_count,
+        observed_savings_tokens=measured_savings * hit_count,
+    )
+    decision = evaluate_cluster(stats)
+
+    return {
+        "scenario": "Repeated policy rules across agent sessions",
+        "benchmark_type": "controlled_deterministic",
+        "compression_method": "exact rule deduplication",
+        "traffic_basis": "10 illustrative observations at regular 30-minute intervals",
+        "raw_tokens": raw_tokens,
+        "compact_tokens": compact_tokens,
+        "measured_savings_per_use": measured_savings,
+        "decision": {
+            "approved": decision.approve,
+            "env": round(decision.env, 1),
+            "confidence": round(decision.confidence, 3),
+            "expected_future_uses": round(decision.expected_future_uses, 1),
+            "optimization_cost": decision.optimization_cost,
+            "savings_source": decision.savings_source,
+            "reasoning": decision.reasoning,
+        },
+        "disclosure": (
+            "Compression savings are measured. Demand timing is controlled "
+            "benchmark traffic, not production customer history."
         ),
     }
 
