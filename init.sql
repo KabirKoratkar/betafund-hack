@@ -23,8 +23,18 @@ CREATE TABLE IF NOT EXISTS token_traces (
     latency_ms INT,
     memory_hit BOOLEAN,
     query_text STRING,
-    response_preview STRING
+    response_preview STRING,
+    prompt_tokens INT,
+    completion_tokens INT,
+    provider_cost FLOAT,
+    usage_source STRING
 );
+
+-- Safe upgrades for databases created by an earlier build.
+ALTER TABLE token_traces ADD COLUMN IF NOT EXISTS prompt_tokens INT;
+ALTER TABLE token_traces ADD COLUMN IF NOT EXISTS completion_tokens INT;
+ALTER TABLE token_traces ADD COLUMN IF NOT EXISTS provider_cost FLOAT;
+ALTER TABLE token_traces ADD COLUMN IF NOT EXISTS usage_source STRING;
 
 -- Pre-built view for the Streamlit dashboard
 CREATE OR REPLACE VIEW cost_savings_dashboard AS
@@ -55,5 +65,14 @@ CREATE TABLE IF NOT EXISTS governor_decisions (
     confidence FLOAT,
     expected_future_uses FLOAT,
     optimization_cost INT,
+    savings_per_use INT,
+    savings_source STRING,
+    optimization_cost_source STRING,
+    execution_status STRING,
     reasoning STRING
 );
+
+ALTER TABLE governor_decisions ADD COLUMN IF NOT EXISTS savings_per_use INT;
+ALTER TABLE governor_decisions ADD COLUMN IF NOT EXISTS savings_source STRING;
+ALTER TABLE governor_decisions ADD COLUMN IF NOT EXISTS optimization_cost_source STRING;
+ALTER TABLE governor_decisions ADD COLUMN IF NOT EXISTS execution_status STRING;

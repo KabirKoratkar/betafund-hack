@@ -201,7 +201,10 @@ What you'll see in the terminal:
 
 **Phase 2 — Repeat queries:** Same question sent 4 more times. EverOS starts recognizing it (memory hits). Governor tracks the hit count climbing.
 
-**Phase 3 — Governor decides:** After enough hits, the governor calculates: "This cluster will be used ~15 more times, saving 200 tokens each = 3,000 saved, minus 2,200 cost = +800 net. APPROVE." It flips from HOLD to ✅ APPROVED.
+**Phase 3 — Governor decides:** After enough hits, the governor uses the
+provider receipt from the cold call and the zero-LLM memory hits to calculate
+measured savings per use. The response labels that input `measured`; the
+Reflection budget remains explicitly `configured`.
 
 **Phase 4 — Stats dump:** Prints all tracked clusters with their ENV (expected net value) and confidence scores.
 
@@ -292,10 +295,16 @@ Look at the JSON response — it includes `tier`, `tokens_saved`, `cost_saved`, 
 
 ## What to Build Next (if you have time)
 
-1. **Wire actual EverOS reflection:** In `proxy.py` line 168 there's a `# TODO`. When the governor approves, actually call EverOS's consolidation/reflection API to clean up the memory cluster.
+1. **Wire targeted EverOS execution when available:** The public Reflection
+trigger is global, while OptOrNot cohorts are exact-query keys. Keep verdicts
+advisory until an adapter can prove which memory set was consolidated and
+return its actual cost.
 
-2. **Persist governor stats to Snowflake:** Right now stats are in-memory (reset on restart). Log decisions to the `governor_decisions` table so the dashboard survives restarts.
+2. **Persist forecast state to Snowflake:** Decisions and their economic inputs
+are logged already; the in-process hit timestamps still reset on restart.
 
 3. **VoiceCursor integration:** Run `voice_query.py` as a microservice, hook VoiceCursor up to it, voice-ask "how much have you saved me?" live in the demo.
 
-4. **Tune the governor params:** The defaults in `governor.py` (2000 token cost, 200 savings/use, 0.6 confidence threshold) are educated guesses. Tune them with real data from your demo runs.
+4. **Replace the declared Reflection budget:** Savings/use is measured from
+traffic. Replace the default 2,000-token optimization budget when EverOS
+provides an execution receipt.

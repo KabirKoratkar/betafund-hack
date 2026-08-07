@@ -6,7 +6,11 @@ OpenRouter = unified API that lets you call any model (Mistral, Llama, GPT, Clau
 via one endpoint. You pick the model string and it routes for you.
 """
 
+from __future__ import annotations
+
 import os
+from dataclasses import dataclass
+
 import httpx
 from dotenv import load_dotenv
 
@@ -15,19 +19,58 @@ load_dotenv()
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY") or os.getenv("EVEROS_LLM__API_KEY")
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
-# Model strings on OpenRouter (cheaper model for simple stuff, bigger for complex)
+# Current OpenRouter model IDs; environment overrides protect against catalog drift.
 MODELS = {
-    "cheap":  "mistralai/mistral-7b-instruct",       # ~$0.06/M tokens
-    "full":   "mistralai/mistral-large-latest",       # ~$2/M input, $6/M output
+    "cheap": os.getenv(
+        "OPENROUTER_CHEAP_MODEL",
+        "mistralai/mistral-small-24b-instruct-2501",
+    ),
+    "full": os.getenv(
+        "OPENROUTER_FULL_MODEL",
+        "mistralai/mistral-large-2512",
+    ),
 }
 
 
-def call_llm(prompt: str, model_tier: str = "full") -> str:
+@dataclass(frozen=True)
+class LLMResult:
+    """Text plus the provider's economic receipt for one generation."""
+
+    text: str
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    cost: float | None
+    usage_source: str
+
+
+def _usage_from_response(data: dict) -> dict:
+    """Extract OpenRouter's native-tokenizer usage receipt."""
+    usage = data.get("usage") or {}
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    total_tokens = int(usage.get("total_tokens") or 0)
+    if not total_tokens:
+        total_tokens = prompt_tokens + completion_tokens
+
+    raw_cost = usage.get("cost")
+    cost = float(raw_cost) if raw_cost is not None else None
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "cost": cost,
+        "usage_source": "openrouter" if total_tokens else "missing",
+    }
+
+
+def call_llm(prompt: str, model_tier: str = "full") -> LLMResult:
     """
     Call an LLM via OpenRouter.
-    
+
     model_tier: "cheap" or "full" — maps to the MODELS dict above.
-    Returns the text response.
+    Returns the text plus provider-reported tokens and cost.
     """
     model = MODELS.get(model_tier, MODELS["full"])
 
@@ -47,5 +90,10 @@ def call_llm(prompt: str, model_tier: str = "full") -> str:
     resp.raise_for_status()
     data = resp.json()
 
-    # OpenRouter returns OpenAI-compatible response format
-    return data["choices"][0]["message"]["content"]
+    # OpenRouter returns OpenAI-compatible text plus a usage receipt.
+    usage = _usage_from_response(data)
+    return LLMResult(
+        text=data["choices"][0]["message"]["content"],
+        model=data.get("model", model),
+        **usage,
+    )

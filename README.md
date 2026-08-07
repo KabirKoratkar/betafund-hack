@@ -28,10 +28,17 @@ Expected Net Value =
   - (optimization_cost + maintenance_cost + damage_risk)
 ```
 
-- Reflection costs ~2,000 tokens
-- Each future retrieval saves ~200 tokens
-- 2 future uses → saves 400 → NET = -1,600 (bad investment, skip it)
-- 20 future uses → saves 4,000 → NET = +2,000 (good investment, approve it)
+The proxy records OpenRouter's native-tokenizer receipt and provider cost on a
+cold call. A later EverOS memory hit establishes the observed tokens saved for
+that cohort. The decision exposes where each input came from:
+
+- `savings_source=measured` means real cold-versus-memory traffic.
+- `optimization_cost_source=configured` means the declared Reflection budget
+  (`EVEROS_REFLECTION_COST_TOKENS`, default `2000`) is still an assumption.
+- If provider usage is absent, `usage_source=estimated_fallback` is shown.
+
+That separation is intentional: measured evidence is never presented as if it
+also proved an unobserved consolidation cost.
 
 ## Quick Start
 

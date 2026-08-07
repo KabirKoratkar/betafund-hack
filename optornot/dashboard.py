@@ -6,11 +6,12 @@ Streamlit app showing live token savings + governor decisions.
 Run:  streamlit run dashboard.py
 """
 
-import streamlit as st
-import snowflake.connector
+import os
+
 import pandas as pd
 import requests
-import os
+import snowflake.connector
+import streamlit as st
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -22,6 +23,7 @@ PROXY_URL = os.getenv("PROXY_URL", "http://localhost:8080")
 
 # ── Snowflake Connection ──
 
+
 @st.cache_resource
 def get_conn():
     return snowflake.connector.connect(
@@ -32,6 +34,7 @@ def get_conn():
         schema=os.getenv("SNOWFLAKE_SCHEMA", "PROXY"),
         warehouse=os.getenv("SNOWFLAKE_WAREHOUSE", "COMPUTE_WH"),
     )
+
 
 conn = get_conn()
 
@@ -50,13 +53,19 @@ with tab1:
         st.info("No traces yet — send queries through the proxy first.")
     else:
         df.columns = [c.upper() for c in df.columns]
-        total = df.agg({
-            "TOTAL_TOKENS_SAVED": "sum",
-            "TOTAL_SAVED": "sum",
-            "TOTAL_QUERIES": "sum",
-            "MEMORY_HITS": "sum",
-        })
-        hit_rate = (total["MEMORY_HITS"] / total["TOTAL_QUERIES"] * 100) if total["TOTAL_QUERIES"] > 0 else 0
+        total = df.agg(
+            {
+                "TOTAL_TOKENS_SAVED": "sum",
+                "TOTAL_SAVED": "sum",
+                "TOTAL_QUERIES": "sum",
+                "MEMORY_HITS": "sum",
+            }
+        )
+        hit_rate = (
+            (total["MEMORY_HITS"] / total["TOTAL_QUERIES"] * 100)
+            if total["TOTAL_QUERIES"] > 0
+            else 0
+        )
 
         col1.metric("Total Queries", int(total["TOTAL_QUERIES"]))
         col2.metric("Memory Hit Rate", f"{hit_rate:.1f}%")
@@ -94,11 +103,19 @@ with tab2:
         else:
             for c in clusters:
                 status = "✅ APPROVED" if c["approved"] else "⏸️ HOLD"
-                with st.expander(f"{status}  `{c['cluster_id']}`  —  {c['hit_count']} hits,  ENV: {c['env']}"):
+                with st.expander(
+                    f"{status}  `{c['cluster_id']}`  —  {c['hit_count']} hits,  ENV: {c['env']}"
+                ):
                     gcol1, gcol2, gcol3 = st.columns(3)
                     gcol1.metric("Hits", c["hit_count"])
                     gcol2.metric("Expected Net Value", f"{c['env']:+.0f} tokens")
                     gcol3.metric("Confidence", f"{c['confidence']:.0%}")
+                    st.caption(
+                        f"Savings/use: {c['savings_per_use']} tokens "
+                        f"({c['savings_source']}) · Optimization cost: "
+                        f"{c['optimization_cost']} tokens "
+                        f"({c['optimization_cost_source']})"
+                    )
                     st.write(c["reasoning"])
     except requests.exceptions.ConnectionError:
         st.warning("Can't reach the proxy — make sure it's running on :8080")

@@ -11,16 +11,19 @@ Two paths:
 Set EVEROS_API_KEY in .env for cloud, or EVEROS_URL for local.
 """
 
+from __future__ import annotations
+
+import hashlib
 import os
 import time
-import hashlib
+
 import httpx
 from dotenv import load_dotenv
 
 load_dotenv()
 
 # --- Config ---
-EVEROS_API_KEY = os.getenv("EVEROS_API_KEY")       # cloud
+EVEROS_API_KEY = os.getenv("EVEROS_API_KEY")  # cloud
 EVEROS_LOCAL_URL = os.getenv("EVEROS_URL", "http://127.0.0.1:8000")  # local
 USE_CLOUD = bool(EVEROS_API_KEY)
 
@@ -39,12 +42,18 @@ def semantic_hash(text: str) -> str:
 
 _cloud_client = None
 
+
 def _get_cloud_client():
     """Lazy-init the EverOS Cloud client (reuse across calls)."""
     global _cloud_client
     if _cloud_client is None:
         from everos_cloud import EverOS
-        _cloud_client = EverOS(api_key=EVEROS_API_KEY)
+
+        _cloud_client = EverOS(
+            api_key=EVEROS_API_KEY,
+            app_id=APP_ID,
+            project_id=PROJECT_ID,
+        )
     return _cloud_client
 
 
@@ -61,33 +70,26 @@ def _cloud_add(user_id: str, session_id: str, messages: list[dict]) -> dict:
         }
         for m in messages
     ]
-    resp = client.v1.memories.add(
-        messages=formatted,
-        user_id=user_id,
-        session_id=session_id,
-    )
-    return {"status": "ok", "data": str(resp)}
+    resp = client.add(session_id=session_id, messages=formatted)
+    client.flush(session_id=session_id)
+    data = resp.model_dump(mode="json") if hasattr(resp, "model_dump") else str(resp)
+    return {"status": "ok", "data": data}
 
 
 def _cloud_search(user_id: str, query: str, top_k: int = 5) -> list[dict]:
     """Search EverOS Cloud memory."""
     client = _get_cloud_client()
-    results = client.search(query, user_id=user_id)
-    # Normalize to list of dicts with 'content' and 'score' keys
-    if hasattr(results, "data") and results.data:
-        return [
-            {
-                "content": getattr(item, "content", getattr(item, "memory", str(item))),
-                "score": getattr(item, "score", getattr(item, "relevance", 0.5)),
-            }
-            for item in results.data
-        ]
-    return []
+    results = client.search(query, user_id=user_id, top_k=top_k)
+    payload = (
+        results.model_dump(mode="json") if hasattr(results, "model_dump") else results
+    )
+    return _normalize_search_payload({"data": payload})
 
 
 # ──────────────────────────────────────────────
 # Local API path (pip install everos, then `everos server start`)
 # ──────────────────────────────────────────────
+
 
 def _local_add(user_id: str, session_id: str, messages: list[dict]) -> dict:
     """Store messages in local EverOS server."""
@@ -102,20 +104,28 @@ def _local_add(user_id: str, session_id: str, messages: list[dict]) -> dict:
         for m in messages
     ]
     # Add memory
-    r = httpx.post(f"{EVEROS_LOCAL_URL}/api/v2/memory/add", json={
-        "session_id": session_id,
-        "app_id": APP_ID,
-        "project_id": PROJECT_ID,
-        "messages": formatted,
-    }, timeout=10)
+    r = httpx.post(
+        f"{EVEROS_LOCAL_URL}/api/v2/memory/add",
+        json={
+            "session_id": session_id,
+            "app_id": APP_ID,
+            "project_id": PROJECT_ID,
+            "messages": formatted,
+        },
+        timeout=10,
+    )
     r.raise_for_status()
 
     # Flush = forces EverOS to extract structured memory from raw messages
-    flush = httpx.post(f"{EVEROS_LOCAL_URL}/api/v2/memory/flush", json={
-        "session_id": session_id,
-        "app_id": APP_ID,
-        "project_id": PROJECT_ID,
-    }, timeout=10)
+    flush = httpx.post(
+        f"{EVEROS_LOCAL_URL}/api/v2/memory/flush",
+        json={
+            "session_id": session_id,
+            "app_id": APP_ID,
+            "project_id": PROJECT_ID,
+        },
+        timeout=10,
+    )
     flush.raise_for_status()
 
     return r.json()
@@ -123,13 +133,17 @@ def _local_add(user_id: str, session_id: str, messages: list[dict]) -> dict:
 
 def _local_search(user_id: str, query: str, top_k: int = 5) -> list[dict]:
     """Search local EverOS memory."""
-    r = httpx.post(f"{EVEROS_LOCAL_URL}/api/v2/memory/search", json={
-        "user_id": user_id,
-        "app_id": APP_ID,
-        "project_id": PROJECT_ID,
-        "query": query,
-        "top_k": top_k,
-    }, timeout=10)
+    r = httpx.post(
+        f"{EVEROS_LOCAL_URL}/api/v2/memory/search",
+        json={
+            "user_id": user_id,
+            "app_id": APP_ID,
+            "project_id": PROJECT_ID,
+            "query": query,
+            "top_k": top_k,
+        },
+        timeout=10,
+    )
     r.raise_for_status()
     return _normalize_search_payload(r.json())
 
@@ -161,12 +175,14 @@ def _normalize_search_payload(data: object) -> list[dict]:
             or item.get("summary")
             or ""
         )
-        normalized.append({
-            "id": item.get("id"),
-            "content": str(content),
-            "score": float(item.get("score", item.get("relevance", 0.0)) or 0.0),
-            "source": "everos",
-        })
+        normalized.append(
+            {
+                "id": item.get("id"),
+                "content": str(content),
+                "score": float(item.get("score", item.get("relevance", 0.0)) or 0.0),
+                "source": "everos",
+            }
+        )
     return normalized
 
 
@@ -174,13 +190,14 @@ def _normalize_search_payload(data: object) -> list[dict]:
 # Public API (auto-picks cloud vs local)
 # ──────────────────────────────────────────────
 
+
 def add_memory(user_id: str, session_id: str, messages: list[dict]) -> dict:
     """Store conversation turn in EverOS. Call after every proxy response."""
     try:
         if USE_CLOUD:
             return _cloud_add(user_id, session_id, messages)
         return _local_add(user_id, session_id, messages)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - memory must degrade to the LLM path
         print(f"[memory] add failed: {e}")
         return {"error": str(e)}
 
@@ -191,7 +208,7 @@ def search_memory(user_id: str, query: str, top_k: int = 5) -> list[dict]:
         if USE_CLOUD:
             return _cloud_search(user_id, query, top_k)
         return _local_search(user_id, query, top_k)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - memory must degrade to the LLM path
         print(f"[memory] search failed: {e}")
         return []
 
