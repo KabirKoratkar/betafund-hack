@@ -8,9 +8,8 @@ Flow:
   2. If memory hit → return cached (Tier 0)
   3. If miss → route to cheap/full model via OpenRouter
   4. Log everything to Snowflake
-  5. Governor evaluates: should we spend tokens to optimize the
-     memory cluster that was just used? Only if ROI is positive.
-  6. If governor approves → trigger EverOS reflection (consolidation)
+  5. Governor evaluates: would consolidation have positive expected value?
+  6. Log an advisory verdict; execution requires a targeted EverOS adapter.
 """
 
 import time
@@ -21,9 +20,9 @@ from pydantic import BaseModel
 
 from memory import semantic_hash, check_memory_hit, add_memory, search_memory
 from router import route_query, count_tokens, estimate_cost
-from logger import get_snowflake_conn, log_trace
+from logger import get_snowflake_conn, log_governor_decision, log_trace
 from llm import call_llm
-from governor import record_hit, should_optimize, mark_optimized
+from governor import record_hit, should_optimize
 
 
 _sf_conn = None
@@ -59,6 +58,8 @@ class GovernorVerdict(BaseModel):
     env: float          # expected net value in tokens
     confidence: float
     reasoning: str
+    executed: bool = False
+    execution_status: str = "advisory_only"
 
 
 class ChatResponse(BaseModel):
@@ -89,8 +90,10 @@ async def proxy_chat(req: ChatRequest):
     # --- Route ---
     route = route_query(query, memory_hit)
 
-    # --- Build cluster_id (groups related queries for the governor) ---
-    # Using the semantic hash as cluster ID — similar queries share a cluster
+    # --- Build a demand cohort key for the governor ---
+    # This is an exact normalized-query hash, not an EverOS internal cluster ID.
+    # The public Reflection trigger operates globally, so this verdict remains
+    # advisory until a cluster-targeted execution adapter exists.
     cluster_id = f"{req.user_id}:{q_hash}"
 
     # --- Get response ---
@@ -163,11 +166,16 @@ async def proxy_chat(req: ChatRequest):
         confidence=round(decision.confidence, 3),
         reasoning=decision.reasoning,
     )
-
-    if decision.approve:
-        # TODO: trigger EverOS reflection API here
-        # For now, mark it as optimized so the cooldown kicks in
-        mark_optimized(cluster_id)
+    log_governor_decision(_sf_conn, {
+        "cluster_id": cluster_id,
+        "user_id": req.user_id,
+        "approved": decision.approve,
+        "env": decision.env,
+        "confidence": decision.confidence,
+        "expected_future_uses": decision.expected_future_uses,
+        "optimization_cost": decision.optimization_cost,
+        "reasoning": decision.reasoning,
+    })
 
     return ChatResponse(
         response=response_text,

@@ -2,7 +2,9 @@
 
 **To optimize or not to optimize.** A governor that makes economic decisions about whether to spend tokens optimizing AI memory — only when the math says it'll pay off.
 
-> "62% of agent spend is re-reading known context. But blindly optimizing every memory cluster wastes tokens too. We only optimize when ROI is positive."
+> Agents repeatedly pay to retrieve and process known context, but blindly
+> optimizing every memory set can cost more than it saves. OptOrNot recommends
+> consolidation only when its expected value is positive and the risk is bounded.
 
 ## How It Works
 
@@ -11,8 +13,8 @@ Your App → OptOrNot Proxy → EverOS Memory Check
                                 ├── HIT  → Return cached (0 tokens)
                                 └── MISS → Route via OpenRouter (cheap or full model)
                                          ↓
-                              Governor evaluates the memory cluster:
-                                ├── ENV > 0 + high confidence → OPTIMIZE (run reflection)
+                              Governor evaluates the demand cohort:
+                                ├── ENV > 0 + high confidence → RECOMMEND optimization
                                 └── ENV ≤ 0 or low confidence → LEAVE IT ALONE
                                          ↓
                               Log everything to Snowflake → Dashboard
@@ -54,3 +56,9 @@ streamlit run dashboard.py # dashboard on :8501 (separate terminal)
 | Proxy | FastAPI | Intercepts calls, routes, logs |
 | Analytics | Snowflake | Stores traces |
 | Dashboard | Streamlit | Live savings + governor decisions |
+
+> **Current execution boundary:** governor verdicts are advisory and logged.
+> EverOS's public Reflection trigger processes all eligible clusters, while
+> OptOrNot currently tracks exact-query demand cohorts. The proxy therefore
+> does not claim a cluster-specific Reflection ran until a targeted adapter is
+> implemented.

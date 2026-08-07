@@ -14,6 +14,10 @@ load_dotenv()
 
 def get_snowflake_conn():
     """Create a Snowflake connection using env vars."""
+    required = ("SNOWFLAKE_ACCOUNT", "SNOWFLAKE_USER", "SNOWFLAKE_PASSWORD")
+    if not all(os.getenv(name) for name in required):
+        print("[snowflake] credentials missing; running without persistence")
+        return None
     return snowflake.connector.connect(
         account=os.getenv("SNOWFLAKE_ACCOUNT"),
         user=os.getenv("SNOWFLAKE_USER"),
@@ -28,14 +32,16 @@ def log_trace(conn, trace: dict):
     """
     Insert one trace row into token_traces.
     """
-    cursor = conn.cursor()
-    cursor.execute("""
+    if conn is None:
+        return
+    with conn.cursor() as cursor:
+        cursor.execute("""
         INSERT INTO token_traces
         (user_id, session_id, query_hash, tier, original_tokens,
          optimized_tokens, tokens_saved, cost_original, cost_optimized,
          model_used, latency_ms, memory_hit, query_text, response_preview)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-    """, (
+        """, (
         trace.get("user_id", "anon"),
         trace.get("session_id", "default"),
         trace.get("query_hash", ""),
@@ -50,4 +56,26 @@ def log_trace(conn, trace: dict):
         trace.get("memory_hit", False),
         trace.get("query_text", "")[:500],
         trace.get("response_preview", "")[:200],
-    ))
+        ))
+
+
+def log_governor_decision(conn, decision: dict):
+    """Persist one advisory governor verdict for auditability."""
+    if conn is None:
+        return
+    with conn.cursor() as cursor:
+        cursor.execute("""
+            INSERT INTO governor_decisions
+            (cluster_id, user_id, approved, env, confidence,
+             expected_future_uses, optimization_cost, reasoning)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """, (
+            decision.get("cluster_id", ""),
+            decision.get("user_id", "anon"),
+            decision.get("approved", False),
+            decision.get("env", 0.0),
+            decision.get("confidence", 0.0),
+            decision.get("expected_future_uses", 0.0),
+            decision.get("optimization_cost", 0),
+            decision.get("reasoning", "")[:1000],
+        ))

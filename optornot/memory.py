@@ -108,13 +108,15 @@ def _local_add(user_id: str, session_id: str, messages: list[dict]) -> dict:
         "project_id": PROJECT_ID,
         "messages": formatted,
     }, timeout=10)
+    r.raise_for_status()
 
     # Flush = forces EverOS to extract structured memory from raw messages
-    httpx.post(f"{EVEROS_LOCAL_URL}/api/v2/memory/flush", json={
+    flush = httpx.post(f"{EVEROS_LOCAL_URL}/api/v2/memory/flush", json={
         "session_id": session_id,
         "app_id": APP_ID,
         "project_id": PROJECT_ID,
     }, timeout=10)
+    flush.raise_for_status()
 
     return r.json()
 
@@ -128,25 +130,44 @@ def _local_search(user_id: str, query: str, top_k: int = 5) -> list[dict]:
         "query": query,
         "top_k": top_k,
     }, timeout=10)
-    data = r.json()
-    # Normalize: local EverOS returns various formats
+    r.raise_for_status()
+    return _normalize_search_payload(r.json())
+
+
+def _normalize_search_payload(data: object) -> list[dict]:
+    """Normalize current EverOS v2 and legacy search response shapes.
+
+    EverOS v2 returns ``{"request_id": ..., "data": {"episodes": [...]}}``.
+    Keeping legacy list/``results`` support costs little and makes the proxy
+    tolerant of cloud adapters with a flatter response.
+    """
+    items: list[dict] = []
     if isinstance(data, list):
-        return [
-            {
-                "content": item.get("content", item.get("memory", str(item))),
-                "score": item.get("score", item.get("relevance", 0.5)),
-            }
-            for item in data
-        ]
-    if isinstance(data, dict) and "results" in data:
-        return [
-            {
-                "content": item.get("content", item.get("memory", str(item))),
-                "score": item.get("score", item.get("relevance", 0.5)),
-            }
-            for item in data["results"]
-        ]
-    return []
+        items = [item for item in data if isinstance(item, dict)]
+    elif isinstance(data, dict):
+        if isinstance(data.get("results"), list):
+            items = [item for item in data["results"] if isinstance(item, dict)]
+        elif isinstance(data.get("data"), dict):
+            body = data["data"]
+            episodes = body.get("episodes", [])
+            items = [item for item in episodes if isinstance(item, dict)]
+
+    normalized = []
+    for item in items:
+        content = (
+            item.get("content")
+            or item.get("memory")
+            or item.get("episode")
+            or item.get("summary")
+            or ""
+        )
+        normalized.append({
+            "id": item.get("id"),
+            "content": str(content),
+            "score": float(item.get("score", item.get("relevance", 0.0)) or 0.0),
+            "source": "everos",
+        })
+    return normalized
 
 
 # ──────────────────────────────────────────────
