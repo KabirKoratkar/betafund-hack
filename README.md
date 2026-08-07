@@ -1,57 +1,56 @@
 # ⚡ OptOrNot
 
-**Cloudflare for AI tokens.** A transparent proxy that uses persistent memory (EverOS) to eliminate redundant LLM calls and route simple queries to cheaper models via OpenRouter.
+**To optimize or not to optimize.** A governor that makes economic decisions about whether to spend tokens optimizing AI memory — only when the math says it'll pay off.
 
-> "62% of agent spend is re-reading known context. We eliminate that."
+> "62% of agent spend is re-reading known context. But blindly optimizing every memory cluster wastes tokens too. We only optimize when ROI is positive."
 
-## Architecture
+## How It Works
 
 ```
 Your App → OptOrNot Proxy → EverOS Memory Check
-                                    ├── HIT  → Return cached (0 tokens, $0)
-                                    └── MISS → Route via OpenRouter
-                                                ├── Simple → mistral-7b (cheap)
-                                                └── Complex → mistral-large (full)
-                                              ↓
-                                         Log to Snowflake → Streamlit Dashboard
+                                ├── HIT  → Return cached (0 tokens)
+                                └── MISS → Route via OpenRouter (cheap or full model)
+                                         ↓
+                              Governor evaluates the memory cluster:
+                                ├── ENV > 0 + high confidence → OPTIMIZE (run reflection)
+                                └── ENV ≤ 0 or low confidence → LEAVE IT ALONE
+                                         ↓
+                              Log everything to Snowflake → Dashboard
 ```
+
+### The Governor Formula
+
+```
+Expected Net Value = 
+    (expected_future_uses × savings_per_use + quality_improvement)
+  - (optimization_cost + maintenance_cost + damage_risk)
+```
+
+- Reflection costs ~2,000 tokens
+- Each future retrieval saves ~200 tokens
+- 2 future uses → saves 400 → NET = -1,600 (bad investment, skip it)
+- 20 future uses → saves 4,000 → NET = +2,000 (good investment, approve it)
 
 ## Quick Start
 
 ```bash
-# 1. Install deps
 pip install -r requirements.txt
+cp .env.example .env   # fill in your keys
 
-# 2. Copy and fill in your keys
-cp .env.example .env
+# Run init.sql in Snowsight (Snowflake web UI)
 
-# 3. Run the Snowflake init SQL (paste init.sql into Snowsight)
-
-# 4. Start the proxy
 cd optornot
-python proxy.py
-# → http://localhost:8080
-
-# 5. Dashboard (separate terminal)
-streamlit run optornot/dashboard.py
-
-# 6. Test query
-curl -X POST http://localhost:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "messages": [{"role": "user", "content": "What is the capital of France?"}],
-    "user_id": "demo-user",
-    "session_id": "demo-001"
-  }'
+python proxy.py            # proxy on :8080
+streamlit run dashboard.py # dashboard on :8501 (separate terminal)
 ```
 
 ## Stack
 
 | Component | Tool | Role |
 |-----------|------|------|
-| LLM | OpenRouter | Routes to Mistral models (or any model) |
-| Memory | EverOS | Stores + retrieves conversation context |
-| Proxy | FastAPI | Intercepts calls, routes, optimizes |
-| Logging | Snowflake | Stores traces for analytics |
-| Dashboard | Streamlit | Live savings visualization |
-| Voice | VoiceCursor | Natural language dashboard queries |
+| Governor | Custom Python | ROI-based optimization decisions |
+| LLM | OpenRouter | Routes to Mistral models |
+| Memory | EverOS | Stores + retrieves + reflects on context |
+| Proxy | FastAPI | Intercepts calls, routes, logs |
+| Analytics | Snowflake | Stores traces |
+| Dashboard | Streamlit | Live savings + governor decisions |

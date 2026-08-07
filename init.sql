@@ -43,3 +43,17 @@ SELECT
 FROM token_traces
 GROUP BY time_bucket
 ORDER BY time_bucket DESC;
+
+-- Governor decision log — tracks every optimize/hold decision
+CREATE TABLE IF NOT EXISTS governor_decisions (
+    decision_id STRING DEFAULT UUID_STRING(),
+    timestamp TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
+    cluster_id STRING,
+    user_id STRING,
+    approved BOOLEAN,
+    env FLOAT,                  -- expected net value in tokens
+    confidence FLOAT,
+    expected_future_uses FLOAT,
+    optimization_cost INT,
+    reasoning STRING
+);

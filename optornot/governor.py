@@ -1,0 +1,277 @@
+"""
+OptOrNot Governor
+-----------------
+The brain of the system. Decides: should we spend tokens NOW to optimize
+a memory cluster, or leave it alone?
+
+Core formula:
+  Expected Net Value (ENV) =
+    (expected_future_uses × savings_per_use + quality_improvement)
+    - (optimization_cost + maintenance_cost + damage_risk)
+
+  If ENV > 0 AND confidence > threshold → APPROVE optimization
+  Otherwise → LEAVE IT ALONE
+
+Example:
+  - Reflection costs 2,000 tokens
+  - Each future retrieval saves 200 tokens
+  - Used 2x later → saves 400 → NET = -1,600 (bad investment)
+  - Used 20x later → saves 4,000 → NET = +2,000 (good investment)
+"""
+
+import time
+import math
+from dataclasses import dataclass, field
+
+
+@dataclass
+class ClusterStats:
+    """Tracks usage stats for a memory cluster (a group of related memories)."""
+    cluster_id: str
+    user_id: str
+    hit_count: int = 0                  # how many times this cluster has been retrieved
+    hit_timestamps: list[float] = field(default_factory=list)  # when each hit happened
+    total_tokens_retrieved: int = 0     # cumulative tokens pulled from this cluster
+    avg_retrieval_tokens: int = 0       # average tokens per retrieval
+    created_at: float = field(default_factory=time.time)
+    last_hit_at: float = 0
+    last_optimized_at: float = 0        # 0 = never optimized
+    cluster_size_tokens: int = 0        # current size of the raw cluster
+
+
+@dataclass
+class OptimizationDecision:
+    """The governor's verdict on whether to optimize a cluster."""
+    cluster_id: str
+    approve: bool                       # True = run reflection, False = leave it
+    env: float                          # Expected Net Value (positive = profitable)
+    confidence: float                   # 0-1, how confident we are in the prediction
+    expected_future_uses: float         # predicted number of future retrievals
+    savings_per_use: int                # tokens saved per retrieval after optimization
+    optimization_cost: int              # tokens the reflection itself costs
+    reasoning: str                      # human-readable explanation
+
+
+# ── Configuration ──
+
+# How many tokens a reflection (EverOS memory consolidation) typically costs
+REFLECTION_COST_TOKENS = 2000
+
+# How much a reflection typically saves per future retrieval
+# (compressed/cleaner memory = smaller context window = fewer tokens)
+SAVINGS_PER_RETRIEVAL = 200
+
+# Quality improvement bonus (cleaner memory = better answers = fewer retries)
+# Expressed as equivalent token savings
+QUALITY_BONUS_TOKENS = 100
+
+# Maintenance cost (bookkeeping overhead of tracking the optimized cluster)
+MAINTENANCE_COST_TOKENS = 50
+
+# Risk penalty — chance the reflection corrupts/loses useful context
+# Expressed as expected token cost of damage (probability × cost_if_damaged)
+DAMAGE_RISK_TOKENS = 150
+
+# Minimum confidence to approve (0-1)
+CONFIDENCE_THRESHOLD = 0.6
+
+# Minimum data points (hits) before we'll even consider optimizing
+MIN_HITS_TO_EVALUATE = 3
+
+
+def estimate_future_uses(stats: ClusterStats, horizon_hours: float = 24.0) -> float:
+    """
+    Predict how many times this cluster will be hit in the next `horizon_hours`.
+    
+    Uses simple frequency extrapolation:
+      - Calculate hits per hour from historical data
+      - Multiply by horizon
+      - Apply recency weighting (recent hits count more)
+    
+    More sophisticated version could use exponential smoothing or Bayesian estimation,
+    but this is good enough for a hackathon.
+    """
+    if stats.hit_count < 2:
+        return float(stats.hit_count)  # not enough data, assume ~same
+
+    # Time span over which we've observed hits
+    age_hours = (time.time() - stats.created_at) / 3600
+    if age_hours < 0.01:
+        age_hours = 0.01  # avoid division by zero
+
+    # Base rate: hits per hour
+    base_rate = stats.hit_count / age_hours
+
+    # Recency boost: if hits are accelerating, weight recent ones more
+    if len(stats.hit_timestamps) >= 2:
+        recent = stats.hit_timestamps[-3:]  # last 3 hits
+        if len(recent) >= 2:
+            recent_span = (recent[-1] - recent[0]) / 3600
+            if recent_span > 0.001:
+                recent_rate = (len(recent) - 1) / recent_span
+                # Blend: 60% recent rate, 40% base rate
+                blended_rate = 0.6 * recent_rate + 0.4 * base_rate
+            else:
+                blended_rate = base_rate
+        else:
+            blended_rate = base_rate
+    else:
+        blended_rate = base_rate
+
+    return blended_rate * horizon_hours
+
+
+def calculate_confidence(stats: ClusterStats) -> float:
+    """
+    How confident are we in our future-use prediction?
+    More hits + more consistent pattern = higher confidence.
+    
+    Returns 0-1.
+    """
+    # More data points = more confidence (log scale, caps at ~0.9)
+    data_confidence = min(0.9, math.log(stats.hit_count + 1) / math.log(50))
+
+    # Consistency: are hits evenly spaced or bursty?
+    if len(stats.hit_timestamps) >= 3:
+        gaps = [
+            stats.hit_timestamps[i+1] - stats.hit_timestamps[i]
+            for i in range(len(stats.hit_timestamps) - 1)
+        ]
+        avg_gap = sum(gaps) / len(gaps)
+        if avg_gap > 0:
+            # CV (coefficient of variation) — lower = more consistent
+            variance = sum((g - avg_gap) ** 2 for g in gaps) / len(gaps)
+            cv = math.sqrt(variance) / avg_gap
+            consistency = max(0.1, 1.0 - cv)  # low CV = high consistency
+        else:
+            consistency = 0.5
+    else:
+        consistency = 0.5
+
+    return min(1.0, data_confidence * consistency)
+
+
+def evaluate_cluster(stats: ClusterStats) -> OptimizationDecision:
+    """
+    The main governor decision: should we optimize this memory cluster?
+    
+    Returns an OptimizationDecision with the verdict and reasoning.
+    """
+    # Not enough data yet — don't optimize
+    if stats.hit_count < MIN_HITS_TO_EVALUATE:
+        return OptimizationDecision(
+            cluster_id=stats.cluster_id,
+            approve=False,
+            env=0,
+            confidence=0,
+            expected_future_uses=0,
+            savings_per_use=SAVINGS_PER_RETRIEVAL,
+            optimization_cost=REFLECTION_COST_TOKENS,
+            reasoning=f"Not enough data ({stats.hit_count}/{MIN_HITS_TO_EVALUATE} hits needed)",
+        )
+
+    # Already optimized recently — don't re-optimize
+    if stats.last_optimized_at > 0:
+        hours_since = (time.time() - stats.last_optimized_at) / 3600
+        if hours_since < 1.0:
+            return OptimizationDecision(
+                cluster_id=stats.cluster_id,
+                approve=False,
+                env=0,
+                confidence=0,
+                expected_future_uses=0,
+                savings_per_use=SAVINGS_PER_RETRIEVAL,
+                optimization_cost=REFLECTION_COST_TOKENS,
+                reasoning=f"Already optimized {hours_since:.1f}h ago, cooldown active",
+            )
+
+    # ── Calculate Expected Net Value ──
+
+    expected_uses = estimate_future_uses(stats)
+    confidence = calculate_confidence(stats)
+
+    gross_savings = expected_uses * SAVINGS_PER_RETRIEVAL + QUALITY_BONUS_TOKENS
+    total_cost = REFLECTION_COST_TOKENS + MAINTENANCE_COST_TOKENS + DAMAGE_RISK_TOKENS
+    env = gross_savings - total_cost
+
+    approve = env > 0 and confidence >= CONFIDENCE_THRESHOLD
+
+    # Build reasoning string
+    if approve:
+        reasoning = (
+            f"APPROVE: {expected_uses:.1f} expected uses × {SAVINGS_PER_RETRIEVAL} saved/use "
+            f"= {gross_savings:.0f} gross savings - {total_cost} cost = {env:.0f} net tokens. "
+            f"Confidence: {confidence:.0%}"
+        )
+    elif env <= 0:
+        reasoning = (
+            f"REJECT (negative ROI): {expected_uses:.1f} expected uses × {SAVINGS_PER_RETRIEVAL} saved/use "
+            f"= {gross_savings:.0f} gross - {total_cost} cost = {env:.0f} net. Not worth it."
+        )
+    else:
+        reasoning = (
+            f"REJECT (low confidence): ENV is +{env:.0f} but confidence is only "
+            f"{confidence:.0%} (need {CONFIDENCE_THRESHOLD:.0%}). Need more data."
+        )
+
+    return OptimizationDecision(
+        cluster_id=stats.cluster_id,
+        approve=approve,
+        env=env,
+        confidence=confidence,
+        expected_future_uses=expected_uses,
+        savings_per_use=SAVINGS_PER_RETRIEVAL,
+        optimization_cost=REFLECTION_COST_TOKENS,
+        reasoning=reasoning,
+    )
+
+
+# ── In-Memory Stats Tracker ──
+# (In production you'd persist this to Snowflake, but for the hackathon
+# an in-memory dict is fine — it resets when the proxy restarts)
+
+_cluster_stats: dict[str, ClusterStats] = {}
+
+
+def record_hit(cluster_id: str, user_id: str, tokens_retrieved: int = 0):
+    """Call this every time a memory cluster is retrieved during a query."""
+    now = time.time()
+    if cluster_id not in _cluster_stats:
+        _cluster_stats[cluster_id] = ClusterStats(
+            cluster_id=cluster_id,
+            user_id=user_id,
+            created_at=now,
+        )
+    s = _cluster_stats[cluster_id]
+    s.hit_count += 1
+    s.last_hit_at = now
+    s.hit_timestamps.append(now)
+    s.total_tokens_retrieved += tokens_retrieved
+    if s.hit_count > 0:
+        s.avg_retrieval_tokens = s.total_tokens_retrieved // s.hit_count
+
+
+def should_optimize(cluster_id: str) -> OptimizationDecision:
+    """Main entry point: should we run reflection on this cluster?"""
+    if cluster_id not in _cluster_stats:
+        return OptimizationDecision(
+            cluster_id=cluster_id,
+            approve=False,
+            env=0, confidence=0,
+            expected_future_uses=0,
+            savings_per_use=SAVINGS_PER_RETRIEVAL,
+            optimization_cost=REFLECTION_COST_TOKENS,
+            reasoning="No stats recorded for this cluster yet",
+        )
+    return evaluate_cluster(_cluster_stats[cluster_id])
+
+
+def mark_optimized(cluster_id: str):
+    """Call after a successful reflection to update the cooldown timer."""
+    if cluster_id in _cluster_stats:
+        _cluster_stats[cluster_id].last_optimized_at = time.time()
+
+
+def get_all_stats() -> dict[str, ClusterStats]:
+    """Return all tracked clusters (for the dashboard)."""
+    return _cluster_stats.copy()

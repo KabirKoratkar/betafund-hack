@@ -1,17 +1,16 @@
 """
 OptOrNot Proxy
-------------------
-FastAPI server that sits between your app and any LLM (via OpenRouter).
+--------------
+FastAPI server that intercepts LLM calls + runs the governor.
 
 Flow:
-  1. Incoming query hits /v1/chat/completions
-  2. Check EverOS memory — if seen before, return cached (Tier 0, zero tokens)
-  3. If not cached, classify complexity → route to cheap or full model (Tier 1 or 2)
-  4. Strip redundant context (stuff EverOS already knows) to shrink the prompt
-  5. Call LLM via OpenRouter with the optimized prompt
-  6. Log the trace to Snowflake (tokens saved, cost delta, latency)
-  7. Store the new Q&A pair in EverOS for future hits
-  8. Return the response
+  1. Query comes in → check EverOS memory
+  2. If memory hit → return cached (Tier 0)
+  3. If miss → route to cheap/full model via OpenRouter
+  4. Log everything to Snowflake
+  5. Governor evaluates: should we spend tokens to optimize the
+     memory cluster that was just used? Only if ROI is positive.
+  6. If governor approves → trigger EverOS reflection (consolidation)
 """
 
 import time
@@ -24,6 +23,7 @@ from memory import semantic_hash, check_memory_hit, add_memory, search_memory
 from router import route_query, count_tokens, estimate_cost
 from logger import get_snowflake_conn, log_trace
 from llm import call_llm
+from governor import record_hit, should_optimize, mark_optimized
 
 
 _sf_conn = None
@@ -50,7 +50,15 @@ class ChatRequest(BaseModel):
     messages: list[Message]
     user_id: str = "anon"
     session_id: str = "default"
-    model: str | None = None  # ignored — we pick the model
+    model: str | None = None
+
+
+class GovernorVerdict(BaseModel):
+    cluster_id: str
+    approved: bool
+    env: float          # expected net value in tokens
+    confidence: float
+    reasoning: str
 
 
 class ChatResponse(BaseModel):
@@ -61,6 +69,7 @@ class ChatResponse(BaseModel):
     memory_hit: bool
     model_used: str | None
     latency_ms: int
+    governor: GovernorVerdict | None = None  # included when governor runs
 
 
 @app.post("/v1/chat/completions", response_model=ChatResponse)
@@ -73,22 +82,28 @@ async def proxy_chat(req: ChatRequest):
     )
     q_hash = semantic_hash(query)
 
-    # Step 1: Check EverOS memory
+    # --- Memory check ---
     hit = check_memory_hit(req.user_id, query)
     memory_hit = hit is not None
 
-    # Step 2: Route
+    # --- Route ---
     route = route_query(query, memory_hit)
 
-    # Step 3: Get response
+    # --- Build cluster_id (groups related queries for the governor) ---
+    # Using the semantic hash as cluster ID — similar queries share a cluster
+    cluster_id = f"{req.user_id}:{q_hash}"
+
+    # --- Get response ---
     if memory_hit:
         response_text = hit.get("content", hit.get("memory", str(hit)))
         optimized_tokens = 0
         model_tier = None
+        # Record hit for governor tracking
+        record_hit(cluster_id, req.user_id, tokens_retrieved=0)
     else:
         model_tier = route["model_tier"]
-        # Build optimized prompt — inject known context compactly
         context_memories = search_memory(req.user_id, query, top_k=3)
+
         if context_memories:
             known = "\n".join(
                 m.get("content", m.get("memory", ""))
@@ -105,14 +120,17 @@ async def proxy_chat(req: ChatRequest):
         optimized_tokens = count_tokens(optimized_prompt)
         response_text = call_llm(optimized_prompt, model_tier)
 
-    # Step 4: Calculate savings
+        # Record hit with actual tokens used
+        record_hit(cluster_id, req.user_id, tokens_retrieved=optimized_tokens)
+
+    # --- Savings math ---
     original_tokens = route["original_tokens"]
     tokens_saved = original_tokens - (optimized_tokens or 0)
     cost_original = estimate_cost(original_tokens, "full", "input")
     cost_optimized = estimate_cost(optimized_tokens, model_tier or "full", "input") if not memory_hit else 0.0
     latency_ms = int((time.time() - start) * 1000)
 
-    # Step 5: Log to Snowflake
+    # --- Log to Snowflake ---
     log_trace(_sf_conn, {
         "user_id": req.user_id,
         "session_id": req.session_id,
@@ -130,11 +148,26 @@ async def proxy_chat(req: ChatRequest):
         "response_preview": response_text[:200],
     })
 
-    # Step 6: Store in EverOS
+    # --- Store in EverOS ---
     add_memory(req.user_id, req.session_id, [
         {"role": "user", "content": query},
         {"role": "assistant", "content": response_text[:500]},
     ])
+
+    # --- Governor: should we optimize this cluster? ---
+    decision = should_optimize(cluster_id)
+    governor_verdict = GovernorVerdict(
+        cluster_id=cluster_id,
+        approved=decision.approve,
+        env=round(decision.env, 1),
+        confidence=round(decision.confidence, 3),
+        reasoning=decision.reasoning,
+    )
+
+    if decision.approve:
+        # TODO: trigger EverOS reflection API here
+        # For now, mark it as optimized so the cooldown kicks in
+        mark_optimized(cluster_id)
 
     return ChatResponse(
         response=response_text,
@@ -144,7 +177,30 @@ async def proxy_chat(req: ChatRequest):
         memory_hit=memory_hit,
         model_used=model_tier or "memory",
         latency_ms=latency_ms,
+        governor=governor_verdict,
     )
+
+
+# --- Governor dashboard endpoint (for Streamlit) ---
+
+@app.get("/governor/stats")
+async def governor_stats():
+    """Returns all cluster stats + decisions for the dashboard."""
+    from governor import get_all_stats
+    stats = get_all_stats()
+    results = []
+    for cid, s in stats.items():
+        d = should_optimize(cid)
+        results.append({
+            "cluster_id": cid,
+            "hit_count": s.hit_count,
+            "avg_retrieval_tokens": s.avg_retrieval_tokens,
+            "approved": d.approve,
+            "env": round(d.env, 1),
+            "confidence": round(d.confidence, 3),
+            "reasoning": d.reasoning,
+        })
+    return {"clusters": results}
 
 
 @app.get("/health")

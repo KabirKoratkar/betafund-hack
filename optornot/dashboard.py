@@ -1,7 +1,7 @@
 """
 OptOrNot Dashboard
-----------------------
-Streamlit app showing live token savings from the proxy.
+------------------
+Streamlit app showing live token savings + governor decisions.
 
 Run:  streamlit run dashboard.py
 """
@@ -9,13 +9,16 @@ Run:  streamlit run dashboard.py
 import streamlit as st
 import snowflake.connector
 import pandas as pd
+import requests
 import os
 from dotenv import load_dotenv
 
 load_dotenv()
 
-st.set_page_config(page_title="OptOrNot", page_icon="", layout="wide")
-st.title("⚡ OptOrNot — Live Token Savings")
+st.set_page_config(page_title="OptOrNot", page_icon="⚡", layout="wide")
+st.title("⚡ OptOrNot — To Optimize or Not")
+
+PROXY_URL = os.getenv("PROXY_URL", "http://localhost:8080")
 
 # ── Snowflake Connection ──
 
@@ -32,62 +35,75 @@ def get_conn():
 
 conn = get_conn()
 
-# ── Key Metrics ──
+# ── Tab Layout ──
 
-col1, col2, col3, col4 = st.columns(4)
+tab1, tab2 = st.tabs(["📊 Token Savings", "🧠 Governor Decisions"])
 
-df = pd.read_sql("SELECT * FROM cost_savings_dashboard LIMIT 100", conn)
+# ── Tab 1: Token Savings ──
 
-if df.empty:
-    st.info("No traces yet — send some queries through the proxy to see data here.")
-    st.stop()
+with tab1:
+    col1, col2, col3, col4 = st.columns(4)
 
-# Snowflake returns UPPERCASE column names
-df.columns = [c.upper() for c in df.columns]
+    df = pd.read_sql("SELECT * FROM cost_savings_dashboard LIMIT 100", conn)
 
-total = df.agg({
-    "TOTAL_TOKENS_SAVED": "sum",
-    "TOTAL_SAVED": "sum",
-    "TOTAL_QUERIES": "sum",
-    "MEMORY_HITS": "sum",
-})
-hit_rate = (total["MEMORY_HITS"] / total["TOTAL_QUERIES"] * 100) if total["TOTAL_QUERIES"] > 0 else 0
+    if df.empty:
+        st.info("No traces yet — send queries through the proxy first.")
+    else:
+        df.columns = [c.upper() for c in df.columns]
+        total = df.agg({
+            "TOTAL_TOKENS_SAVED": "sum",
+            "TOTAL_SAVED": "sum",
+            "TOTAL_QUERIES": "sum",
+            "MEMORY_HITS": "sum",
+        })
+        hit_rate = (total["MEMORY_HITS"] / total["TOTAL_QUERIES"] * 100) if total["TOTAL_QUERIES"] > 0 else 0
 
-col1.metric("Total Queries", int(total["TOTAL_QUERIES"]))
-col2.metric("Memory Hit Rate", f"{hit_rate:.1f}%")
-col3.metric("Tokens Saved", f"{int(total['TOTAL_TOKENS_SAVED']):,}")
-col4.metric("Cost Saved", f"${total['TOTAL_SAVED']:.4f}")
+        col1.metric("Total Queries", int(total["TOTAL_QUERIES"]))
+        col2.metric("Memory Hit Rate", f"{hit_rate:.1f}%")
+        col3.metric("Tokens Saved", f"{int(total['TOTAL_TOKENS_SAVED']):,}")
+        col4.metric("Cost Saved", f"${total['TOTAL_SAVED']:.4f}")
 
-# ── Savings Over Time ──
+        st.subheader("Savings % Over Time")
+        if "SAVINGS_PCT" in df.columns and "TIME_BUCKET" in df.columns:
+            chart_df = df.set_index("TIME_BUCKET")[["SAVINGS_PCT"]].sort_index()
+            st.line_chart(chart_df)
 
-st.subheader("Savings % Over Time")
-if "SAVINGS_PCT" in df.columns and "TIME_BUCKET" in df.columns:
-    chart_df = df.set_index("TIME_BUCKET")[["SAVINGS_PCT"]].sort_index()
-    st.line_chart(chart_df)
+        st.subheader("Tier Breakdown")
+        tier_df = pd.read_sql(
+            "SELECT tier, COUNT(*) as count FROM token_traces GROUP BY tier", conn
+        )
+        if not tier_df.empty:
+            tier_df.columns = [c.upper() for c in tier_df.columns]
+            st.bar_chart(tier_df.set_index("TIER"))
 
-# ── Tier Breakdown ──
+# ── Tab 2: Governor Decisions ──
 
-st.subheader("Query Breakdown by Tier")
-tier_df = pd.read_sql(
-    "SELECT tier, COUNT(*) as count FROM token_traces GROUP BY tier", conn
-)
-if not tier_df.empty:
-    tier_df.columns = [c.upper() for c in tier_df.columns]
-    st.bar_chart(tier_df.set_index("TIER"))
+with tab2:
+    st.subheader("Memory Cluster Optimization Decisions")
+    st.caption(
+        "The governor evaluates each memory cluster: is it worth spending tokens "
+        "NOW to optimize it, based on predicted future usage?"
+    )
 
-# ── Recent Traces ──
+    try:
+        resp = requests.get(f"{PROXY_URL}/governor/stats", timeout=5)
+        clusters = resp.json().get("clusters", [])
 
-st.subheader("Recent Traces")
-recent = pd.read_sql(
-    "SELECT timestamp, tier, original_tokens, optimized_tokens, tokens_saved, "
-    "model_used, memory_hit, latency_ms, query_text "
-    "FROM token_traces ORDER BY timestamp DESC LIMIT 20",
-    conn,
-)
-if not recent.empty:
-    st.dataframe(recent, use_container_width=True)
+        if not clusters:
+            st.info("No clusters tracked yet. Send some queries first.")
+        else:
+            for c in clusters:
+                status = "✅ APPROVED" if c["approved"] else "⏸️ HOLD"
+                with st.expander(f"{status}  `{c['cluster_id']}`  —  {c['hit_count']} hits,  ENV: {c['env']}"):
+                    gcol1, gcol2, gcol3 = st.columns(3)
+                    gcol1.metric("Hits", c["hit_count"])
+                    gcol2.metric("Expected Net Value", f"{c['env']:+.0f} tokens")
+                    gcol3.metric("Confidence", f"{c['confidence']:.0%}")
+                    st.write(c["reasoning"])
+    except requests.exceptions.ConnectionError:
+        st.warning("Can't reach the proxy — make sure it's running on :8080")
 
-# ── Auto Refresh ──
+# ── Refresh ──
 
 if st.button("🔄 Refresh"):
     st.cache_resource.clear()
