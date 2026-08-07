@@ -12,9 +12,13 @@ import os
 from dataclasses import dataclass
 
 import httpx
-from dotenv import load_dotenv
 
-load_dotenv()
+try:
+    from .config import load_environment
+except ImportError:
+    from config import load_environment
+
+load_environment()
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY") or os.getenv("EVEROS_LLM__API_KEY")
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"

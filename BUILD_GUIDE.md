@@ -71,7 +71,8 @@ You need three services:
 ### 1a. EverOS Cloud (the memory layer)
 - Go to https://everos.evermind.ai → sign up
 - Get your API key from the console
-- Starts with `sk-`
+- Use the credential exactly as issued; EverOS keys are not required to use an
+  `sk-` prefix.
 - This is where conversation memories are stored and searched
 
 ### 1b. OpenRouter (the LLM router)
@@ -227,7 +228,7 @@ Opens in browser at `http://localhost:8501`. Two tabs:
 - Tokens saved (cumulative)
 - Cost saved ($)
 - Line chart of savings % over time
-- Bar chart of tier breakdown (memory_hit vs compressed vs full_agent)
+- Bar chart of tier breakdown (memory_context vs compressed vs full_agent)
 
 **🧠 Governor Decisions tab:**
 - Each memory cluster listed with its hit count

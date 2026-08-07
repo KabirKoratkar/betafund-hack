@@ -4,7 +4,7 @@ Query Router
 Classifies incoming queries by complexity → routes to the cheapest model that works.
 
 Tiers:
-  - Tier 0 (memory_hit):  EverOS already knows the answer → zero LLM tokens
+  - Tier 0 (memory_context): EverOS context → cheap model
   - Tier 1 (compressed):  Simple query → cheap model via OpenRouter
   - Tier 2 (full_agent):  Complex query → full model via OpenRouter
 """
@@ -66,11 +66,11 @@ def route_query(query: str, memory_hit: bool) -> dict:
 
     if memory_hit:
         return {
-            "tier": "memory_hit",
-            "model_tier": None,
+            "tier": "memory_context",
+            "model_tier": "cheap",
             "original_tokens": original_tokens,
-            "optimized_tokens": 0,
-            "cost_estimate": 0.0,
+            "optimized_tokens": original_tokens,
+            "cost_estimate": estimate_cost(original_tokens, "cheap", "input"),
         }
 
     tier = classify_complexity(query)

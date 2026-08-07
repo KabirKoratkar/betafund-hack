@@ -12,9 +12,13 @@ import pandas as pd
 import requests
 import snowflake.connector
 import streamlit as st
-from dotenv import load_dotenv
 
-load_dotenv()
+try:
+    from .config import configured_value, load_environment
+except ImportError:
+    from config import configured_value, load_environment
+
+load_environment()
 
 st.set_page_config(page_title="OptOrNot", page_icon="⚡", layout="wide")
 st.title("⚡ OptOrNot — To Optimize or Not")
@@ -26,6 +30,9 @@ PROXY_URL = os.getenv("PROXY_URL", "http://localhost:8080")
 
 @st.cache_resource
 def get_conn():
+    required = ("SNOWFLAKE_ACCOUNT", "SNOWFLAKE_USER", "SNOWFLAKE_PASSWORD")
+    if not all(configured_value(name) for name in required):
+        return None
     return snowflake.connector.connect(
         account=os.getenv("SNOWFLAKE_ACCOUNT"),
         user=os.getenv("SNOWFLAKE_USER"),
@@ -47,7 +54,11 @@ tab1, tab2 = st.tabs(["📊 Token Savings", "🧠 Governor Decisions"])
 with tab1:
     col1, col2, col3, col4 = st.columns(4)
 
-    df = pd.read_sql("SELECT * FROM cost_savings_dashboard LIMIT 100", conn)
+    if conn is None:
+        st.warning("Snowflake is not configured yet; live proxy economics still work.")
+        df = pd.DataFrame()
+    else:
+        df = pd.read_sql("SELECT * FROM cost_savings_dashboard LIMIT 100", conn)
 
     if df.empty:
         st.info("No traces yet — send queries through the proxy first.")

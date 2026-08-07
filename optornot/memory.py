@@ -18,9 +18,13 @@ import os
 import time
 
 import httpx
-from dotenv import load_dotenv
 
-load_dotenv()
+try:
+    from .config import load_environment
+except ImportError:
+    from config import load_environment
+
+load_environment()
 
 # --- Config ---
 EVEROS_API_KEY = os.getenv("EVEROS_API_KEY")  # cloud
@@ -63,7 +67,7 @@ def _cloud_add(user_id: str, session_id: str, messages: list[dict]) -> dict:
     ts = int(time.time() * 1000)
     formatted = [
         {
-            "sender_id": user_id,
+            "sender_id": user_id if m["role"] == "user" else "optornot-agent",
             "role": m["role"],
             "timestamp": ts,
             "content": m["content"],
@@ -96,7 +100,7 @@ def _local_add(user_id: str, session_id: str, messages: list[dict]) -> dict:
     ts = int(time.time() * 1000)
     formatted = [
         {
-            "sender_id": user_id,
+            "sender_id": user_id if m["role"] == "user" else "optornot-agent",
             "role": m["role"],
             "timestamp": ts,
             "content": m["content"],
@@ -213,10 +217,13 @@ def search_memory(user_id: str, query: str, top_k: int = 5) -> list[dict]:
         return []
 
 
-def check_memory_hit(user_id: str, query: str, threshold: float = 0.85) -> dict | None:
+def check_memory_hit(user_id: str, query: str, threshold: float = 0.80) -> dict | None:
     """
-    High-level check: is this query answerable from memory alone?
-    Returns the best hit if confidence is above threshold, else None.
+    Return relevant EverOS context when its score clears the threshold.
+
+    The returned episode is evidence for a smaller model, not a cached final
+    answer. EverOS episodes are narrative memories and must not be served as if
+    they were byte-for-byte assistant responses.
     """
     results = search_memory(user_id, query, top_k=1)
     if not results:

@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS token_traces (
     user_id STRING,
     session_id STRING,
     query_hash STRING,
-    tier STRING,                -- 'memory_hit' | 'compressed' | 'full_agent'
+    tier STRING,                -- 'memory_context' | 'compressed' | 'full_agent'
     original_tokens INT,
     optimized_tokens INT,
     tokens_saved INT,

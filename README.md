@@ -10,7 +10,7 @@
 
 ```
 Your App → OptOrNot Proxy → EverOS Memory Check
-                                ├── HIT  → Return cached (0 tokens)
+                                ├── HIT  → Compact context + cheap model
                                 └── MISS → Route via OpenRouter (cheap or full model)
                                          ↓
                               Governor evaluates the demand cohort:
@@ -29,8 +29,9 @@ Expected Net Value =
 ```
 
 The proxy records OpenRouter's native-tokenizer receipt and provider cost on a
-cold call. A later EverOS memory hit establishes the observed tokens saved for
-that cohort. The decision exposes where each input came from:
+cold call. A later EverOS context hit is routed through the cheap model and
+establishes the observed savings for that cohort. The decision exposes where
+each input came from:
 
 - `savings_source=measured` means real cold-versus-memory traffic.
 - `optimization_cost_source=configured` means the declared Reflection budget
