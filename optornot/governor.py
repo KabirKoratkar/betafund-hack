@@ -1,15 +1,15 @@
 """
 OptOrNot Governor
 -----------------
-The brain of the system. Decides: should we spend tokens NOW to optimize
-a memory cluster, or leave it alone?
+The brain of the system. Decides whether spending tokens now to consolidate
+a tracked demand cohort is economically justified.
 
 Core formula:
   Expected Net Value (ENV) =
     (expected_future_uses × savings_per_use + quality_improvement)
     - (optimization_cost + maintenance_cost + damage_risk)
 
-  If ENV > 0 AND confidence > threshold → APPROVE optimization
+    If risk is acceptable AND ENV > 0 AND confidence > threshold → APPROVE
   Otherwise → LEAVE IT ALONE
 
 Example:
@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 
 @dataclass
 class ClusterStats:
-    """Tracks usage stats for a memory cluster (a group of related memories)."""
+    """Tracks usage stats for one demand cohort."""
     cluster_id: str
     user_id: str
     hit_count: int = 0                  # how many times this cluster has been retrieved
@@ -41,9 +41,9 @@ class ClusterStats:
 
 @dataclass
 class OptimizationDecision:
-    """The governor's verdict on whether to optimize a cluster."""
+    """The governor's advisory verdict for a demand cohort."""
     cluster_id: str
-    approve: bool                       # True = run reflection, False = leave it
+    approve: bool                       # True = recommend, False = leave it alone
     env: float                          # Expected Net Value (positive = profitable)
     confidence: float                   # 0-1, how confident we are in the prediction
     expected_future_uses: float         # predicted number of future retrievals
@@ -78,6 +78,14 @@ CONFIDENCE_THRESHOLD = 0.6
 # Minimum data points (hits) before we'll even consider optimizing
 MIN_HITS_TO_EVALUATE = 3
 
+# Forecast guardrails. A burst of demo traffic must not extrapolate to
+# thousands of future uses merely because it arrived within a few seconds.
+MIN_OBSERVATION_HOURS = 6.0
+MAX_EXPECTED_USES = 50.0
+
+# Risk is a veto, not something sufficiently large savings can buy through.
+RISK_CEILING_TOKENS = 2500
+
 
 def estimate_future_uses(stats: ClusterStats, horizon_hours: float = 24.0) -> float:
     """
@@ -96,8 +104,7 @@ def estimate_future_uses(stats: ClusterStats, horizon_hours: float = 24.0) -> fl
 
     # Time span over which we've observed hits
     age_hours = (time.time() - stats.created_at) / 3600
-    if age_hours < 0.01:
-        age_hours = 0.01  # avoid division by zero
+    age_hours = max(age_hours, MIN_OBSERVATION_HOURS)
 
     # Base rate: hits per hour
     base_rate = stats.hit_count / age_hours
@@ -118,7 +125,7 @@ def estimate_future_uses(stats: ClusterStats, horizon_hours: float = 24.0) -> fl
     else:
         blended_rate = base_rate
 
-    return blended_rate * horizon_hours
+    return min(MAX_EXPECTED_USES, blended_rate * horizon_hours)
 
 
 def calculate_confidence(stats: ClusterStats) -> float:
@@ -128,8 +135,9 @@ def calculate_confidence(stats: ClusterStats) -> float:
     
     Returns 0-1.
     """
-    # More data points = more confidence (log scale, caps at ~0.9)
-    data_confidence = min(0.9, math.log(stats.hit_count + 1) / math.log(50))
+    # Bayesian-shaped saturation: confidence rises quickly enough to be useful
+    # in a demo, while never treating a handful of samples as certainty.
+    data_confidence = 1.0 - math.exp(-stats.hit_count / 5.0)
 
     # Consistency: are hits evenly spaced or bursty?
     if len(stats.hit_timestamps) >= 3:
@@ -151,9 +159,17 @@ def calculate_confidence(stats: ClusterStats) -> float:
     return min(1.0, data_confidence * consistency)
 
 
-def evaluate_cluster(stats: ClusterStats) -> OptimizationDecision:
+def evaluate_cluster(
+    stats: ClusterStats,
+    *,
+    optimization_cost: int = REFLECTION_COST_TOKENS,
+    savings_per_use: int = SAVINGS_PER_RETRIEVAL,
+    quality_bonus: int = QUALITY_BONUS_TOKENS,
+    maintenance_cost: int = MAINTENANCE_COST_TOKENS,
+    damage_risk: int = DAMAGE_RISK_TOKENS,
+) -> OptimizationDecision:
     """
-    The main governor decision: should we optimize this memory cluster?
+    Decide whether consolidation is economically justified for this cohort.
     
     Returns an OptimizationDecision with the verdict and reasoning.
     """
@@ -165,8 +181,8 @@ def evaluate_cluster(stats: ClusterStats) -> OptimizationDecision:
             env=0,
             confidence=0,
             expected_future_uses=0,
-            savings_per_use=SAVINGS_PER_RETRIEVAL,
-            optimization_cost=REFLECTION_COST_TOKENS,
+            savings_per_use=savings_per_use,
+            optimization_cost=optimization_cost,
             reasoning=f"Not enough data ({stats.hit_count}/{MIN_HITS_TO_EVALUATE} hits needed)",
         )
 
@@ -180,8 +196,8 @@ def evaluate_cluster(stats: ClusterStats) -> OptimizationDecision:
                 env=0,
                 confidence=0,
                 expected_future_uses=0,
-                savings_per_use=SAVINGS_PER_RETRIEVAL,
-                optimization_cost=REFLECTION_COST_TOKENS,
+                savings_per_use=savings_per_use,
+                optimization_cost=optimization_cost,
                 reasoning=f"Already optimized {hours_since:.1f}h ago, cooldown active",
             )
 
@@ -190,22 +206,28 @@ def evaluate_cluster(stats: ClusterStats) -> OptimizationDecision:
     expected_uses = estimate_future_uses(stats)
     confidence = calculate_confidence(stats)
 
-    gross_savings = expected_uses * SAVINGS_PER_RETRIEVAL + QUALITY_BONUS_TOKENS
-    total_cost = REFLECTION_COST_TOKENS + MAINTENANCE_COST_TOKENS + DAMAGE_RISK_TOKENS
+    gross_savings = expected_uses * savings_per_use + quality_bonus
+    total_cost = optimization_cost + maintenance_cost + damage_risk
     env = gross_savings - total_cost
 
-    approve = env > 0 and confidence >= CONFIDENCE_THRESHOLD
+    safe = damage_risk <= RISK_CEILING_TOKENS
+    approve = safe and env > 0 and confidence >= CONFIDENCE_THRESHOLD
 
     # Build reasoning string
-    if approve:
+    if not safe:
         reasoning = (
-            f"APPROVE: {expected_uses:.1f} expected uses × {SAVINGS_PER_RETRIEVAL} saved/use "
+            f"REJECT (risk veto): estimated damage risk {damage_risk} exceeds "
+            f"hard ceiling {RISK_CEILING_TOKENS}. Savings cannot override safety."
+        )
+    elif approve:
+        reasoning = (
+            f"APPROVE: {expected_uses:.1f} expected uses × {savings_per_use} saved/use "
             f"= {gross_savings:.0f} gross savings - {total_cost} cost = {env:.0f} net tokens. "
             f"Confidence: {confidence:.0%}"
         )
     elif env <= 0:
         reasoning = (
-            f"REJECT (negative ROI): {expected_uses:.1f} expected uses × {SAVINGS_PER_RETRIEVAL} saved/use "
+            f"REJECT (negative ROI): {expected_uses:.1f} expected uses × {savings_per_use} saved/use "
             f"= {gross_savings:.0f} gross - {total_cost} cost = {env:.0f} net. Not worth it."
         )
     else:
@@ -220,8 +242,8 @@ def evaluate_cluster(stats: ClusterStats) -> OptimizationDecision:
         env=env,
         confidence=confidence,
         expected_future_uses=expected_uses,
-        savings_per_use=SAVINGS_PER_RETRIEVAL,
-        optimization_cost=REFLECTION_COST_TOKENS,
+        savings_per_use=savings_per_use,
+        optimization_cost=optimization_cost,
         reasoning=reasoning,
     )
 
@@ -234,7 +256,7 @@ _cluster_stats: dict[str, ClusterStats] = {}
 
 
 def record_hit(cluster_id: str, user_id: str, tokens_retrieved: int = 0):
-    """Call this every time a memory cluster is retrieved during a query."""
+    """Record one use of a tracked demand cohort."""
     now = time.time()
     if cluster_id not in _cluster_stats:
         _cluster_stats[cluster_id] = ClusterStats(
@@ -252,7 +274,7 @@ def record_hit(cluster_id: str, user_id: str, tokens_retrieved: int = 0):
 
 
 def should_optimize(cluster_id: str) -> OptimizationDecision:
-    """Main entry point: should we run reflection on this cluster?"""
+    """Return the advisory optimization verdict for a demand cohort."""
     if cluster_id not in _cluster_stats:
         return OptimizationDecision(
             cluster_id=cluster_id,
