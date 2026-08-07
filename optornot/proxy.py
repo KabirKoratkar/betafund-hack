@@ -12,17 +12,27 @@ Flow:
   6. Log an advisory verdict; execution requires a targeted EverOS adapter.
 """
 
+from __future__ import annotations
+
+import os
 import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-from memory import semantic_hash, check_memory_hit, add_memory, search_memory
-from router import route_query, count_tokens, estimate_cost
-from logger import get_snowflake_conn, log_governor_decision, log_trace
-from llm import call_llm
-from governor import record_hit, should_optimize
+try:  # Package imports for tests and `uvicorn optornot.proxy:app`.
+    from .governor import observed_baseline, record_observation, should_optimize
+    from .llm import call_llm
+    from .logger import get_snowflake_conn, log_governor_decision, log_trace
+    from .memory import add_memory, check_memory_hit, search_memory, semantic_hash
+    from .router import count_tokens, estimate_cost, route_query
+except ImportError:  # Script imports for `cd optornot && python proxy.py`.
+    from governor import observed_baseline, record_observation, should_optimize
+    from llm import call_llm
+    from logger import get_snowflake_conn, log_governor_decision, log_trace
+    from memory import add_memory, check_memory_hit, search_memory, semantic_hash
+    from router import count_tokens, estimate_cost, route_query
 
 
 _sf_conn = None
@@ -55,8 +65,13 @@ class ChatRequest(BaseModel):
 class GovernorVerdict(BaseModel):
     cluster_id: str
     approved: bool
-    env: float          # expected net value in tokens
+    env: float  # expected net value in tokens
     confidence: float
+    expected_future_uses: float
+    savings_per_use: int
+    optimization_cost: int
+    savings_source: str
+    optimization_cost_source: str
     reasoning: str
     executed: bool = False
     execution_status: str = "advisory_only"
@@ -67,6 +82,12 @@ class ChatResponse(BaseModel):
     tier: str
     tokens_saved: int
     cost_saved: float
+    baseline_tokens: int
+    actual_tokens: int
+    prompt_tokens: int
+    completion_tokens: int
+    provider_cost: float
+    usage_source: str
     memory_hit: bool
     model_used: str | None
     latency_ms: int
@@ -99,10 +120,13 @@ async def proxy_chat(req: ChatRequest):
     # --- Get response ---
     if memory_hit:
         response_text = hit.get("content", hit.get("memory", str(hit)))
-        optimized_tokens = 0
+        prompt_tokens = 0
+        completion_tokens = 0
+        actual_tokens = 0
+        actual_cost = 0.0
+        usage_source = "memory_hit"
         model_tier = None
-        # Record hit for governor tracking
-        record_hit(cluster_id, req.user_id, tokens_retrieved=0)
+        model_used = "memory"
     else:
         model_tier = route["model_tier"]
         context_memories = search_memory(req.user_id, query, top_k=3)
@@ -120,42 +144,76 @@ async def proxy_chat(req: ChatRequest):
         else:
             optimized_prompt = query
 
-        optimized_tokens = count_tokens(optimized_prompt)
-        response_text = call_llm(optimized_prompt, model_tier)
+        llm_result = call_llm(optimized_prompt, model_tier)
+        response_text = llm_result.text
+        prompt_tokens = llm_result.prompt_tokens
+        completion_tokens = llm_result.completion_tokens
+        actual_tokens = llm_result.total_tokens
+        actual_cost = llm_result.cost
+        usage_source = llm_result.usage_source
+        model_used = llm_result.model
 
-        # Record hit with actual tokens used
-        record_hit(cluster_id, req.user_id, tokens_retrieved=optimized_tokens)
+        # Defensive fallback: keep the demo operational if a provider omits
+        # usage, while labeling the receipt as estimated instead of measured.
+        if not actual_tokens:
+            prompt_tokens = count_tokens(optimized_prompt)
+            completion_tokens = count_tokens(response_text)
+            actual_tokens = prompt_tokens + completion_tokens
+            usage_source = "estimated_fallback"
+        if actual_cost is None:
+            actual_cost = estimate_cost(
+                prompt_tokens, model_tier, "input"
+            ) + estimate_cost(completion_tokens, model_tier, "output")
 
     # --- Savings math ---
-    original_tokens = route["original_tokens"]
-    tokens_saved = original_tokens - (optimized_tokens or 0)
-    cost_original = estimate_cost(original_tokens, "full", "input")
-    cost_optimized = estimate_cost(optimized_tokens, model_tier or "full", "input") if not memory_hit else 0.0
+    record_observation(
+        cluster_id,
+        req.user_id,
+        actual_tokens=actual_tokens,
+        actual_cost=actual_cost,
+        memory_hit=memory_hit,
+    )
+    baseline_tokens, baseline_cost = observed_baseline(cluster_id)
+    original_tokens = baseline_tokens or actual_tokens
+    tokens_saved = max(original_tokens - actual_tokens, 0)
+    cost_original = baseline_cost or actual_cost
+    cost_optimized = actual_cost
     latency_ms = int((time.time() - start) * 1000)
 
     # --- Log to Snowflake ---
-    log_trace(_sf_conn, {
-        "user_id": req.user_id,
-        "session_id": req.session_id,
-        "query_hash": q_hash,
-        "tier": route["tier"],
-        "original_tokens": original_tokens,
-        "optimized_tokens": optimized_tokens,
-        "tokens_saved": tokens_saved,
-        "cost_original": cost_original,
-        "cost_optimized": cost_optimized,
-        "model_used": model_tier or "memory",
-        "latency_ms": latency_ms,
-        "memory_hit": memory_hit,
-        "query_text": query,
-        "response_preview": response_text[:200],
-    })
+    log_trace(
+        _sf_conn,
+        {
+            "user_id": req.user_id,
+            "session_id": req.session_id,
+            "query_hash": q_hash,
+            "tier": route["tier"],
+            "original_tokens": original_tokens,
+            "optimized_tokens": actual_tokens,
+            "tokens_saved": tokens_saved,
+            "cost_original": cost_original,
+            "cost_optimized": cost_optimized,
+            "model_used": model_used,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "provider_cost": actual_cost,
+            "usage_source": usage_source,
+            "latency_ms": latency_ms,
+            "memory_hit": memory_hit,
+            "query_text": query,
+            "response_preview": response_text[:200],
+        },
+    )
 
     # --- Store in EverOS ---
-    add_memory(req.user_id, req.session_id, [
-        {"role": "user", "content": query},
-        {"role": "assistant", "content": response_text[:500]},
-    ])
+    add_memory(
+        req.user_id,
+        req.session_id,
+        [
+            {"role": "user", "content": query},
+            {"role": "assistant", "content": response_text[:500]},
+        ],
+    )
 
     # --- Governor: should we optimize this cluster? ---
     decision = should_optimize(cluster_id)
@@ -164,26 +222,44 @@ async def proxy_chat(req: ChatRequest):
         approved=decision.approve,
         env=round(decision.env, 1),
         confidence=round(decision.confidence, 3),
+        expected_future_uses=round(decision.expected_future_uses, 1),
+        savings_per_use=decision.savings_per_use,
+        optimization_cost=decision.optimization_cost,
+        savings_source=decision.savings_source,
+        optimization_cost_source=decision.optimization_cost_source,
         reasoning=decision.reasoning,
     )
-    log_governor_decision(_sf_conn, {
-        "cluster_id": cluster_id,
-        "user_id": req.user_id,
-        "approved": decision.approve,
-        "env": decision.env,
-        "confidence": decision.confidence,
-        "expected_future_uses": decision.expected_future_uses,
-        "optimization_cost": decision.optimization_cost,
-        "reasoning": decision.reasoning,
-    })
+    log_governor_decision(
+        _sf_conn,
+        {
+            "cluster_id": cluster_id,
+            "user_id": req.user_id,
+            "approved": decision.approve,
+            "env": decision.env,
+            "confidence": decision.confidence,
+            "expected_future_uses": decision.expected_future_uses,
+            "optimization_cost": decision.optimization_cost,
+            "savings_per_use": decision.savings_per_use,
+            "savings_source": decision.savings_source,
+            "optimization_cost_source": decision.optimization_cost_source,
+            "execution_status": "advisory_only",
+            "reasoning": decision.reasoning,
+        },
+    )
 
     return ChatResponse(
         response=response_text,
         tier=route["tier"],
         tokens_saved=max(tokens_saved, 0),
         cost_saved=round(max(cost_original - cost_optimized, 0), 6),
+        baseline_tokens=original_tokens,
+        actual_tokens=actual_tokens,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        provider_cost=round(actual_cost, 8),
+        usage_source=usage_source,
         memory_hit=memory_hit,
-        model_used=model_tier or "memory",
+        model_used=model_used,
         latency_ms=latency_ms,
         governor=governor_verdict,
     )
@@ -191,23 +267,34 @@ async def proxy_chat(req: ChatRequest):
 
 # --- Governor dashboard endpoint (for Streamlit) ---
 
+
 @app.get("/governor/stats")
 async def governor_stats():
     """Returns all cluster stats + decisions for the dashboard."""
-    from governor import get_all_stats
+    try:
+        from .governor import get_all_stats
+    except ImportError:
+        from governor import get_all_stats
     stats = get_all_stats()
     results = []
     for cid, s in stats.items():
         d = should_optimize(cid)
-        results.append({
-            "cluster_id": cid,
-            "hit_count": s.hit_count,
-            "avg_retrieval_tokens": s.avg_retrieval_tokens,
-            "approved": d.approve,
-            "env": round(d.env, 1),
-            "confidence": round(d.confidence, 3),
-            "reasoning": d.reasoning,
-        })
+        results.append(
+            {
+                "cluster_id": cid,
+                "hit_count": s.hit_count,
+                "avg_retrieval_tokens": s.avg_retrieval_tokens,
+                "approved": d.approve,
+                "env": round(d.env, 1),
+                "confidence": round(d.confidence, 3),
+                "expected_future_uses": round(d.expected_future_uses, 1),
+                "savings_per_use": d.savings_per_use,
+                "optimization_cost": d.optimization_cost,
+                "savings_source": d.savings_source,
+                "optimization_cost_source": d.optimization_cost_source,
+                "reasoning": d.reasoning,
+            }
+        )
     return {"clusters": results}
 
 
@@ -218,4 +305,10 @@ async def health():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("proxy:app", host="0.0.0.0", port=8080, reload=True)
+
+    uvicorn.run(
+        "proxy:app",
+        host="0.0.0.0",
+        port=8080,
+        reload=os.getenv("DEV_RELOAD") == "1",
+    )

@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import time
 import unittest
+from unittest.mock import patch
 
+from fastapi.testclient import TestClient
+
+from optornot import proxy
 from optornot.governor import (
     MAX_EXPECTED_USES,
     ClusterStats,
@@ -10,7 +14,9 @@ from optornot.governor import (
     estimate_future_uses,
     evaluate_cluster,
 )
-from optornot.memory import _normalize_search_payload
+from optornot.llm import LLMResult, _usage_from_response
+from optornot.logger import log_governor_decision, log_trace
+from optornot.memory import _cloud_add, _cloud_search, _normalize_search_payload
 
 
 class GovernorTests(unittest.TestCase):
@@ -27,8 +33,15 @@ class GovernorTests(unittest.TestCase):
 
     def test_confidence_rises_with_more_observations(self) -> None:
         now = time.time()
-        low = ClusterStats("low", "user", hit_count=3, hit_timestamps=[now-3, now-2, now-1])
-        high = ClusterStats("high", "user", hit_count=12, hit_timestamps=[now-i for i in range(12, 0, -1)])
+        low = ClusterStats(
+            "low", "user", hit_count=3, hit_timestamps=[now - 3, now - 2, now - 1]
+        )
+        high = ClusterStats(
+            "high",
+            "user",
+            hit_count=12,
+            hit_timestamps=[now - i for i in range(12, 0, -1)],
+        )
         self.assertGreater(calculate_confidence(high), calculate_confidence(low))
 
     def test_risk_veto_overrides_positive_roi(self) -> None:
@@ -48,6 +61,122 @@ class GovernorTests(unittest.TestCase):
         self.assertFalse(decision.approve)
         self.assertIn("risk veto", decision.reasoning)
 
+    def test_prefers_measured_savings_over_configured_fallback(self) -> None:
+        now = time.time()
+        stats = ClusterStats(
+            "measured",
+            "user",
+            hit_count=10,
+            hit_timestamps=[now - i * 60 for i in range(10, 0, -1)],
+            created_at=now - 6 * 3600,
+            savings_samples=4,
+            observed_savings_tokens=1_000,
+        )
+        decision = evaluate_cluster(stats)
+        self.assertEqual(decision.savings_per_use, 250)
+        self.assertEqual(decision.savings_source, "measured")
+
+
+class OpenRouterUsageTests(unittest.TestCase):
+    def test_extracts_provider_usage_receipt(self) -> None:
+        receipt = _usage_from_response(
+            {
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 30,
+                    "total_tokens": 150,
+                    "cost": 0.00042,
+                }
+            }
+        )
+        self.assertEqual(receipt["total_tokens"], 150)
+        self.assertEqual(receipt["cost"], 0.00042)
+        self.assertEqual(receipt["usage_source"], "openrouter")
+
+    def test_marks_missing_provider_usage(self) -> None:
+        receipt = _usage_from_response({})
+        self.assertEqual(receipt["total_tokens"], 0)
+        self.assertEqual(receipt["usage_source"], "missing")
+
+
+class ProxyEconomicsTests(unittest.TestCase):
+    def test_cold_call_then_memory_hit_uses_observed_receipt(self) -> None:
+        provider_result = LLMResult(
+            text="Paris",
+            model="test/provider-model",
+            prompt_tokens=40,
+            completion_tokens=60,
+            total_tokens=100,
+            cost=0.001,
+            usage_source="openrouter",
+        )
+        request = {
+            "messages": [
+                {"role": "user", "content": "Unique test: capital of France?"}
+            ],
+            "user_id": "receipt-test-user",
+            "session_id": "receipt-test-session",
+        }
+
+        with (
+            patch.object(proxy, "get_snowflake_conn", return_value=None),
+            patch.object(
+                proxy,
+                "check_memory_hit",
+                side_effect=[None, {"content": "Paris", "score": 0.99}],
+            ),
+            patch.object(proxy, "search_memory", return_value=[]),
+            patch.object(proxy, "add_memory", return_value={"status": "ok"}),
+            patch.object(proxy, "call_llm", return_value=provider_result) as provider,
+            TestClient(proxy.app) as client,
+        ):
+            cold = client.post("/v1/chat/completions", json=request)
+            warm = client.post("/v1/chat/completions", json=request)
+
+        self.assertEqual(cold.status_code, 200)
+        self.assertEqual(cold.json()["actual_tokens"], 100)
+        self.assertEqual(cold.json()["usage_source"], "openrouter")
+        self.assertEqual(warm.status_code, 200)
+        self.assertEqual(warm.json()["baseline_tokens"], 100)
+        self.assertEqual(warm.json()["actual_tokens"], 0)
+        self.assertEqual(warm.json()["tokens_saved"], 100)
+        self.assertEqual(warm.json()["governor"]["savings_source"], "measured")
+        provider.assert_called_once()
+
+
+class SnowflakeLoggingTests(unittest.TestCase):
+    class FakeCursor:
+        def __init__(self):
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+
+    class FakeConnection:
+        def __init__(self):
+            self.fake_cursor = SnowflakeLoggingTests.FakeCursor()
+
+        def cursor(self):
+            return self.fake_cursor
+
+    def test_trace_and_governor_insert_shapes_match_schema(self) -> None:
+        conn = self.FakeConnection()
+        log_trace(conn, {})
+        log_governor_decision(conn, {})
+
+        trace_sql, trace_params = conn.fake_cursor.calls[0]
+        decision_sql, decision_params = conn.fake_cursor.calls[1]
+        self.assertIn("prompt_tokens, completion_tokens, provider_cost", trace_sql)
+        self.assertEqual(len(trace_params), 18)
+        self.assertIn("savings_source, optimization_cost_source", decision_sql)
+        self.assertEqual(len(decision_params), 12)
+
 
 class EverOSNormalizationTests(unittest.TestCase):
     def test_normalizes_v2_episode_envelope(self) -> None:
@@ -62,13 +191,62 @@ class EverOSNormalizationTests(unittest.TestCase):
         }
         self.assertEqual(
             _normalize_search_payload(payload),
-            [{
-                "id": "ep-1",
-                "content": "Kabir likes tea",
-                "score": 0.91,
-                "source": "everos",
-            }],
+            [
+                {
+                    "id": "ep-1",
+                    "content": "Kabir likes tea",
+                    "score": 0.91,
+                    "source": "everos",
+                }
+            ],
         )
+
+    def test_cloud_sdk_uses_public_add_flush_and_search_surface(self) -> None:
+        class Result:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def model_dump(self, mode="python"):
+                return self.payload
+
+        class FakeEverOS:
+            def __init__(self):
+                self.calls = []
+
+            def add(self, **kwargs):
+                self.calls.append(("add", kwargs))
+                return Result({"status": "accumulated", "message_count": 2})
+
+            def flush(self, **kwargs):
+                self.calls.append(("flush", kwargs))
+
+            def search(self, query, **kwargs):
+                self.calls.append(("search", {"query": query, **kwargs}))
+                return Result(
+                    {
+                        "episodes": [
+                            {
+                                "id": "ep-cloud",
+                                "episode": "Cloud memory",
+                                "score": 0.96,
+                            }
+                        ]
+                    }
+                )
+
+        fake = FakeEverOS()
+        with patch("optornot.memory._get_cloud_client", return_value=fake):
+            added = _cloud_add(
+                "user",
+                "session",
+                [{"role": "user", "content": "remember this"}],
+            )
+            found = _cloud_search("user", "remember", top_k=3)
+
+        self.assertEqual(added["status"], "ok")
+        self.assertEqual([name for name, _ in fake.calls], ["add", "flush", "search"])
+        self.assertEqual(found[0]["content"], "Cloud memory")
+        self.assertEqual(found[0]["score"], 0.96)
 
 
 if __name__ == "__main__":

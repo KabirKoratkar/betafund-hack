@@ -14,16 +14,26 @@ import tiktoken
 # tiktoken = fast token counter (originally OpenAI's, works as a general tokenizer)
 _enc = tiktoken.get_encoding("cl100k_base")
 
-# --- Pricing ($ per 1M tokens, from OpenRouter) ---
+# --- Fallback pricing ($ per 1M tokens, from OpenRouter's 2026-08-07 catalog) ---
+# Normal requests use the provider-reported cost receipt instead.
 MODEL_COSTS = {
-    "cheap": {"input": 0.06, "output": 0.06},       # mistral-7b
-    "full":  {"input": 2.00, "output": 6.00},        # mistral-large
+    "cheap": {"input": 0.05, "output": 0.08},
+    "full": {"input": 0.50, "output": 1.50},
 }
 
 COMPLEX_KEYWORDS = [
-    "analyze", "compare", "explain why", "step by step",
-    "summarize the entire", "write a", "generate", "create",
-    "multi-step", "reasoning", "evaluate", "design",
+    "analyze",
+    "compare",
+    "explain why",
+    "step by step",
+    "summarize the entire",
+    "write a",
+    "generate",
+    "create",
+    "multi-step",
+    "reasoning",
+    "evaluate",
+    "design",
 ]
 
 
